@@ -1276,6 +1276,36 @@ unsafe impl<'a, 'b> Searcher<'a> for StrSearcher<'a, 'b> {
                 }
             }
             StrSearcherImpl::TwoWay(ref mut searcher) => {
+                #[cfg(any(
+                    all(target_arch = "x86_64", target_feature = "sse2"),
+                    all(target_arch = "loongarch64", target_feature = "lsx"),
+                    all(target_arch = "aarch64", target_feature = "neon")
+                ))]
+                if searcher.simd_probe_offset != 0 {
+                    let haystack = self.haystack.as_bytes();
+                    let needle = self.needle.as_bytes();
+                    let found =
+                        simd_find(needle, haystack, searcher.position, searcher.simd_probe_offset);
+                    // Leave the searcher in the state `TwoWaySearcher::next` would have left it
+                    // in: the forward cursor moves past the match, or to the end of the haystack.
+                    // Nothing is known about the haystack at the new cursor, so the short period
+                    // memory is reset. The long period marker in `memory` and the backward state
+                    // (`end`, `memory_back`) are left untouched.
+                    if searcher.memory != usize::MAX {
+                        searcher.memory = 0;
+                    }
+                    return match found {
+                        Some(pos) => {
+                            searcher.position = pos + needle.len();
+                            Some((pos, pos + needle.len()))
+                        }
+                        None => {
+                            searcher.position = haystack.len();
+                            None
+                        }
+                    };
+                }
+
                 let is_long = searcher.memory == usize::MAX;
                 // write out `true` and `false` cases to encourage the compiler
                 // to specialize the two cases separately.
@@ -1417,6 +1447,14 @@ struct TwoWaySearcher {
     /// it's a 64-bit "fingerprint" where each set bit `j` corresponds
     /// to a (byte & 63) == j present in the needle.
     byteset: u64,
+    /// Offset of the second probe byte used by `simd_find`, or 0 if the SIMD fast path of
+    /// `StrSearcher::next_match` does not apply to this needle.
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "loongarch64", target_feature = "lsx"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    simd_probe_offset: usize,
 
     // variables
     position: usize,
@@ -1511,6 +1549,13 @@ impl TwoWaySearcher {
             (crit_pos_true, period_true)
         };
 
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "loongarch64", target_feature = "lsx"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))]
+        let simd_probe_offset = simd_find_probe_offset(needle);
+
         // A particularly readable explanation of what's going on here can be found
         // in Crochemore and Rytter's book "Text Algorithms", ch 13. Specifically
         // see the code for "Algorithm CP" on p. 323.
@@ -1541,6 +1586,12 @@ impl TwoWaySearcher {
                 crit_pos_back,
                 period,
                 byteset: Self::byteset_create(&needle[..period]),
+                #[cfg(any(
+                    all(target_arch = "x86_64", target_feature = "sse2"),
+                    all(target_arch = "loongarch64", target_feature = "lsx"),
+                    all(target_arch = "aarch64", target_feature = "neon")
+                ))]
+                simd_probe_offset,
 
                 position: 0,
                 end,
@@ -1560,6 +1611,12 @@ impl TwoWaySearcher {
                 crit_pos_back: crit_pos,
                 period: cmp::max(crit_pos, needle.len() - crit_pos) + 1,
                 byteset: Self::byteset_create(needle),
+                #[cfg(any(
+                    all(target_arch = "x86_64", target_feature = "sse2"),
+                    all(target_arch = "loongarch64", target_feature = "lsx"),
+                    all(target_arch = "aarch64", target_feature = "neon")
+                ))]
+                simd_probe_offset,
 
                 position: 0,
                 end,
@@ -2056,6 +2113,165 @@ fn simd_contains(needle: &str, haystack: &str) -> Option<bool> {
     }
 
     Some(result)
+}
+
+/// Decides, once per needle, whether `StrSearcher::next_match` uses [`simd_find`], and with which
+/// second probe byte.
+///
+/// Returns the offset of the second probe byte, or 0 if the needle should be searched for with
+/// the two-way algorithm instead. The probe is chosen exactly like in [`simd_contains`].
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "loongarch64", target_feature = "lsx"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+fn simd_find_probe_offset(needle: &[u8]) -> usize {
+    match needle.len() {
+        // never bail out on len=2 needles because the probes will fully cover them and have
+        // no degenerate cases.
+        2 => 1,
+        3..=32 => {
+            // try a few bytes in case first and last byte of the needle are the same.
+            // If there is no different byte, fall back to two-way since we could otherwise hit
+            // some degenerate cases. This never returns an offset of 0 since `needle[0]` is
+            // equal to itself.
+            let first_probe = needle[0];
+            (needle.len().saturating_sub(4)..needle.len())
+                .rfind(|&idx| needle[idx] != first_probe)
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Forward SIMD search for short needles, the counterpart of [`simd_contains`] used by
+/// `StrSearcher::next_match`.
+///
+/// Returns the index of the first occurrence of `needle` in `haystack` that starts at or after
+/// `start`. It uses the same prefilter as `simd_contains`, but it has to report the leftmost
+/// match: blocks are verified in haystack order and the search stops at the first match.
+///
+/// `second_probe_offset` must be the non-zero value returned by [`simd_find_probe_offset`] for
+/// this needle.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "loongarch64", target_feature = "lsx"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[inline]
+fn simd_find(
+    needle: &[u8],
+    haystack: &[u8],
+    start: usize,
+    second_probe_offset: usize,
+) -> Option<usize> {
+    debug_assert!(needle.len() > 1 && needle.len() <= 32);
+    debug_assert!(second_probe_offset > 0 && second_probe_offset < needle.len());
+
+    use crate::ops::BitAnd;
+    use crate::simd::cmp::SimdPartialEq;
+    use crate::simd::{mask8x16 as Mask, u8x16 as Block};
+
+    // All indices below are relative to `start`.
+    let haystack = &haystack[start..];
+    let last_byte_offset = needle.len() - 1;
+
+    // do a naive search if the haystack is too small to fit
+    if haystack.len() < Block::LEN + last_byte_offset {
+        return haystack.windows(needle.len()).position(|c| c == needle).map(|i| start + i);
+    }
+
+    let first_probe: Block = Block::splat(needle[0]);
+    let second_probe: Block = Block::splat(needle[second_probe_offset]);
+    // first byte are already checked by the outer loop. to verify a match only the
+    // remainder has to be compared.
+    let trimmed_needle = &needle[1..];
+
+    // Like in `simd_contains`, candidate verification is kept out of the hot loop.
+    let check_mask = #[cold]
+    |idx: usize, mut mask: u16| -> Option<usize> {
+        // Candidates are visited from the lowest bit up, i.e. in haystack order.
+        while mask != 0 {
+            let trailing = mask.trailing_zeros() as usize;
+            let offset = idx + trailing + 1;
+            // SAFETY: `idx` is only ever a chunk index passed to `test_chunk`, so
+            // `idx + last_byte_offset + Block::LEN <= haystack.len()` (see the loop conditions).
+            // mask is between 0 and 15 trailing zeroes, we skip one additional byte that was
+            // already compared and then take `trimmed_needle.len() == last_byte_offset` bytes,
+            // so the slice ends at or before `idx + Block::LEN + last_byte_offset`.
+            // The two slices passed to `small_slice_eq` have the same length.
+            unsafe {
+                let sub = haystack.get_unchecked(offset..).get_unchecked(..trimmed_needle.len());
+                if small_slice_eq(sub, trimmed_needle) {
+                    return Some(idx + trailing);
+                }
+            }
+            mask &= !(1 << trailing);
+        }
+        None
+    };
+
+    let test_chunk = |idx| -> u16 {
+        // SAFETY: this requires at least LANES bytes being readable at idx
+        // that is ensured by the loop ranges (see comments below)
+        let a: Block = unsafe { haystack.as_ptr().add(idx).cast::<Block>().read_unaligned() };
+        // SAFETY: this requires LANES + second_probe_offset bytes being readable at idx.
+        // `second_probe_offset <= last_byte_offset`, and the loop ranges ensure that
+        // `idx + last_byte_offset + LANES <= haystack.len()`.
+        let b: Block = unsafe {
+            haystack.as_ptr().add(idx).add(second_probe_offset).cast::<Block>().read_unaligned()
+        };
+        let eq_first: Mask = a.simd_eq(first_probe);
+        let eq_last: Mask = b.simd_eq(second_probe);
+        let both = eq_first.bitand(eq_last);
+        both.to_bitmask() as u16
+    };
+
+    let mut i = 0;
+    // The loop condition must ensure that there's enough headroom to read LANE bytes,
+    // and not only at the current index but also at the index shifted by block_offset
+    const UNROLL: usize = 4;
+    while i + last_byte_offset + UNROLL * Block::LEN < haystack.len() {
+        let mut masks = [0u16; UNROLL];
+        for j in 0..UNROLL {
+            masks[j] = test_chunk(i + j * Block::LEN);
+        }
+        // Check the chunks in order so that the first match found is the leftmost one.
+        for j in 0..UNROLL {
+            let mask = masks[j];
+            if mask != 0 {
+                if let Some(found) = check_mask(i + j * Block::LEN, mask) {
+                    return Some(start + found);
+                }
+            }
+        }
+        i += UNROLL * Block::LEN;
+    }
+    while i + last_byte_offset + Block::LEN < haystack.len() {
+        let mask = test_chunk(i);
+        if mask != 0 {
+            if let Some(found) = check_mask(i, mask) {
+                return Some(start + found);
+            }
+        }
+        i += Block::LEN;
+    }
+
+    // Process the tail that didn't fit into LANES-sized steps.
+    // This simply repeats the same procedure but as right-aligned chunk instead
+    // of a left-aligned one. The last byte must be exactly flush with the string end so
+    // we don't miss a single byte or read out of bounds.
+    // The tail chunk may overlap positions below `i`. Those were already rejected above,
+    // so the first match found here is still the leftmost one.
+    let i = haystack.len() - last_byte_offset - Block::LEN;
+    let mask = test_chunk(i);
+    if mask != 0 {
+        if let Some(found) = check_mask(i, mask) {
+            return Some(start + found);
+        }
+    }
+
+    None
 }
 
 /// Compares short slices for equality.
