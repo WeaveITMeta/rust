@@ -7,7 +7,7 @@
 //!
 //! [`collections`]: crate::collections
 
-use super::aes_prf::{self, Secrets};
+use super::aes_prf::{self, Short};
 use super::{BuildHasher, Hash, Hasher, SipHasher13};
 use crate::cell::Cell;
 use crate::fmt;
@@ -37,6 +37,12 @@ use crate::sys::random::hashmap_random_keys;
 /// let mut map = HashMap::with_hasher(s);
 /// map.insert(1, 2);
 /// ```
+// Invariant: every `RandomState` is created after this process's hashing
+// mode is final (secrets published, or SipHash-1-3 forever), because every
+// constructor goes through `aes_prf::secrets_or_init` first. `build_hasher`
+// and `hash_one` re-read the published pointer each time; by the invariant
+// they always see the same answer for a given process, so one `RandomState`
+// never hashes in two modes.
 #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
 #[derive(Clone)]
 pub struct RandomState {
@@ -61,13 +67,15 @@ impl RandomState {
     #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
     pub fn new() -> RandomState {
         if let Some(s) = aes_prf::secrets_or_init() {
-            // A fresh, unpredictable per-map key that never repeats within the
-            // process: AES under a key of its own over (per-thread counter,
-            // thread id). Unlike `k0 + 1` below, consecutive maps are unrelated.
+            // A fresh, unpredictable per-map key that does not repeat within
+            // the process: AES under a key of its own over (per-thread
+            // counter, thread id). Unlike `k0 + 1` below, consecutive maps are
+            // unrelated. (After `fork`, parent and child continue the same
+            // sequence, exactly as they did with `k0 + 1`.)
             thread_local!(static COUNTER: Cell<u64> = const { Cell::new(0) });
             let ctr = COUNTER.with(|c| {
                 let v = c.get();
-                c.set(v + 1);
+                c.set(v.wrapping_add(1));
                 v
             });
             let (k0, k1) = s.tweak(crate::thread::current_id().as_u64().get(), ctr);
@@ -103,6 +111,8 @@ impl RandomState {
     #[doc(hidden)]
     #[unstable(feature = "aes_prf_test_hooks", issue = "none")]
     pub fn __from_raw_keys(k0: u64, k1: u64) -> RandomState {
+        // Keep the invariant on `RandomState`: settle the mode first.
+        let _ = aes_prf::secrets_or_init();
         RandomState { k0, k1 }
     }
 
@@ -136,23 +146,37 @@ pub fn __aes_prf_active() -> bool {
 #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
 impl BuildHasher for RandomState {
     type Hasher = DefaultHasher;
+    // On targets without the AES path `Short` is uninhabited and the `Some`
+    // arms below are unreachable.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))),
+        allow(unreachable_code)
+    )]
     #[inline]
     fn build_hasher(&self) -> DefaultHasher {
+        debug_assert!(aes_prf::mode_is_final(), "RandomState created before the hashing mode was final");
         match aes_prf::secrets() {
-            Some(s) => DefaultHasher(Inner::short(s, self.k0, self.k1)),
+            Some(s) => DefaultHasher(Inner::Short(Short::new(s, self.k0, self.k1))),
             None => DefaultHasher(Inner::Sip(SipHasher13::new_with_keys(self.k0, self.k1))),
         }
     }
 
+    // On targets without the AES path `Short` is uninhabited and the `Some`
+    // arms below are unreachable.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))),
+        allow(unreachable_code)
+    )]
     #[inline]
     fn hash_one<T: Hash>(&self, x: T) -> u64 {
         // Same result as the provided method (build_hasher, hash, finish).
         // Each arm hashes through a hasher type of its own, so `T::hash` is
         // instantiated once per mode and the AES arm starts from a statically
         // known empty state instead of a run-time mode tag.
+        debug_assert!(aes_prf::mode_is_final(), "RandomState created before the hashing mode was final");
         match aes_prf::secrets() {
             Some(s) => {
-                let mut h = AesFirst(Inner::short(s, self.k0, self.k1));
+                let mut h = AesFirst(Inner::Short(Short::new(s, self.k0, self.k1)));
                 x.hash(&mut h);
                 h.0.finish()
             }
@@ -173,28 +197,23 @@ impl BuildHasher for RandomState {
 #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
 pub struct DefaultHasher(Inner);
 
-/// The hashing mode. `DefaultHasher::new()`, and every hasher on a target or
-/// CPU without the AES path, is `Sip`. A hasher from an AES-mode
-/// `RandomState` starts as `Short` and becomes `Sip` (keyed with the map's
-/// key, after replaying the bytes so far) once more than 16 bytes have been
-/// written.
+/// The hashing mode. `DefaultHasher::new()`, and every hasher on a CPU
+/// without AES, is `Sip`. A hasher from an AES-mode `RandomState` starts as
+/// `Short` and becomes `Sip` (keyed with the map's key, after replaying the
+/// bytes so far) once more than 16 bytes have been written. On targets
+/// without the AES path `Short` is uninhabited, so the variant is absent:
+/// `DefaultHasher` has `SipHasher13`'s layout and no mode check.
 #[derive(Clone)]
 enum Inner {
     Sip(SipHasher13),
     Short(Short),
 }
 
-#[derive(Clone, Copy)]
-struct Short {
-    secrets: &'static Secrets,
-    /// The map's 16-byte key `T`: the AES tweak here, the SipHash key after a
-    /// spill.
-    key: u128,
-    /// The bytes written so far, little-endian packed; bytes `len..` are 0.
-    buf: u128,
-    /// `0..=16`.
-    len: usize,
-}
+#[cfg(not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))))]
+const _: () = assert!(
+    size_of::<DefaultHasher>() == size_of::<SipHasher13>()
+        && align_of::<DefaultHasher>() == align_of::<SipHasher13>()
+);
 
 /// Little-endian load of `b.len() <= 16` bytes without reading outside `b`.
 #[inline(always)]
@@ -218,25 +237,15 @@ fn load_le(b: &[u8]) -> u128 {
 }
 
 impl Inner {
+    /// Appends `bytes`, of which there are `n`. `v` computes them
+    /// little-endian (zero above byte `n`); it is only called while the total
+    /// stays at most 16 bytes.
     #[inline(always)]
-    fn short(secrets: &'static Secrets, k0: u64, k1: u64) -> Inner {
-        Inner::Short(Short { secrets, key: k0 as u128 | (k1 as u128) << 64, buf: 0, len: 0 })
-    }
-
-    /// Appends `bytes`, of which there are `n`. `v` holds them little-endian
-    /// (zero above byte `n`) and is only used while the total stays at most
-    /// 16 bytes.
-    #[inline(always)]
-    fn push(&mut self, v: u128, n: usize, bytes: &[u8]) {
+    fn push(&mut self, n: usize, bytes: &[u8], v: impl FnOnce() -> u128) {
         match self {
             Inner::Sip(h) => h.write(bytes),
             Inner::Short(s) => {
-                if s.len + n <= 16 {
-                    // A shift of 128 needs `s.len == 16`, hence `n == 0` and
-                    // `v == 0`: the wrapping shift then leaves `buf` alone.
-                    s.buf |= v.wrapping_shl(8 * s.len as u32);
-                    s.len += n;
-                } else {
+                if n > 16 || !s.try_push(v(), n) {
                     self.spill(bytes);
                 }
             }
@@ -248,10 +257,12 @@ impl Inner {
     #[inline]
     fn spill(&mut self, bytes: &[u8]) {
         let Inner::Short(s) = *self else { unreachable!() };
-        *self = Inner::Sip(SipHasher13::new_with_keys(s.key as u64, (s.key >> 64) as u64));
+        let (k0, k1) = s.sip_keys();
+        let (buf, len) = s.buffered();
+        *self = Inner::Sip(SipHasher13::new_with_keys(k0, k1));
         let Inner::Sip(h) = self else { unreachable!() };
-        if s.len > 0 {
-            h.write(&s.buf.to_le_bytes()[..s.len]);
+        if len > 0 {
+            h.write(&buf[..len]);
         }
         h.write(bytes);
     }
@@ -260,15 +271,7 @@ impl Inner {
     fn finish(&self) -> u64 {
         match self {
             Inner::Sip(h) => h.finish(),
-            Inner::Short(s) => {
-                let x = if s.len == 16 {
-                    s.buf ^ s.secrets.t16()
-                } else {
-                    // `len <= 15`: byte 15 is free and carries the length.
-                    s.buf | (s.len as u128) << 120
-                };
-                s.secrets.prf_lo(x ^ s.key)
-            }
+            Inner::Short(s) => s.finish(),
         }
     }
 }
@@ -281,32 +284,31 @@ macro_rules! impl_hasher {
         impl Hasher for $ty {
             #[inline]
             fn write(&mut self, msg: &[u8]) {
-                let v = if msg.len() <= 16 { load_le(msg) } else { 0 };
-                self.0.push(v, msg.len(), msg)
+                self.0.push(msg.len(), msg, || load_le(msg))
             }
             #[inline]
             fn write_u8(&mut self, i: u8) {
-                self.0.push(i as u128, 1, &i.to_ne_bytes())
+                self.0.push(1, &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_u16(&mut self, i: u16) {
-                self.0.push(i as u128, 2, &i.to_ne_bytes())
+                self.0.push(2, &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_u32(&mut self, i: u32) {
-                self.0.push(i as u128, 4, &i.to_ne_bytes())
+                self.0.push(4, &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_u64(&mut self, i: u64) {
-                self.0.push(i as u128, 8, &i.to_ne_bytes())
+                self.0.push(8, &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_u128(&mut self, i: u128) {
-                self.0.push(i, 16, &i.to_ne_bytes())
+                self.0.push(16, &i.to_ne_bytes(), || i)
             }
             #[inline]
             fn write_usize(&mut self, i: usize) {
-                self.0.push(i as u128, size_of::<usize>(), &i.to_ne_bytes())
+                self.0.push(size_of::<usize>(), &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_length_prefix(&mut self, len: usize) {
