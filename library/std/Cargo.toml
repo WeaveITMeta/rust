@@ -166,4 +166,7 @@ check-cfg = [
     'cfg(target_has_reliable_f16_math)',
     'cfg(target_has_reliable_f128)',
     'cfg(target_has_reliable_f128_math)',
+    # Default hasher: test-only hooks and a build that pretends AES is absent.
+    'cfg(aes_prf_test_hooks)',
+    'cfg(aes_prf_force_fallback)',
 ]
