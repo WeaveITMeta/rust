@@ -151,6 +151,13 @@ pub(crate) unsafe fn retain_raw<const SINGLE_REGION: bool, T, F>(
     /// retained elements are moved into the next hole. On normal return,
     /// `g.read == end`.
     ///
+    /// For `Vec` (`SINGLE_REGION`) of small elements without drop glue the loop
+    /// is branch-free on the result of `f`: every element is copied into the
+    /// hole at `g.write`, and `g.write` advances only if the element is kept.
+    /// A rejected element's bytes are later overwritten or end up past the new
+    /// length. This avoids a mispredicted branch per element when the
+    /// predicate's result is not predictable.
+    ///
     /// # Safety
     /// - `src` and `dst` must be the physical addresses of `g.read` and `g.write`.
     /// - `src` contains `end - g.read` elements at least and
@@ -169,6 +176,34 @@ pub(crate) unsafe fn retain_raw<const SINGLE_REGION: bool, T, F>(
     {
         let src_start = g.read;
         let dst_start = g.write;
+        // The branch-free loop stores every element, so a predicate that rejects
+        // everything pays one store per element that the branchy loop skips.
+        // Measured on x86-64: that cost stays in the noise for 2 to 8 byte
+        // elements, but 16 and 32 byte elements (wider copies) and 1 byte
+        // elements (one byte store per element) regress clearly when nothing
+        // is kept.
+        if SINGLE_REGION
+            && !mem::needs_drop::<T>()
+            && mem::size_of::<T>() >= 2
+            && mem::size_of::<T>() <= mem::size_of::<usize>()
+        {
+            while g.read < end {
+                // SAFETY: `g.read < end` and `src` has `end - src_start` elements at least.
+                let cur = unsafe { src.add(g.read - src_start) };
+                // SAFETY: `cur` is initialized and exclusively accessible. If `f` panics,
+                // nothing has been copied yet and the guard sees `cur` as unchecked.
+                let keep = f(unsafe { &mut *cur });
+                // SAFETY: `g.write < g.read < end`, so the hole and `cur` are different
+                // slots and don't overlap. `cur` is copied even if it was rejected: `T` has
+                // no drop glue, so a rejected element needs no drop and its copy in the hole
+                // is dead bytes that the next copy overwrites or that lie past the final
+                // length. `cur` itself is not read again.
+                unsafe { ptr::copy_nonoverlapping(cur, dst.add(g.write - dst_start), 1) };
+                g.write += keep as usize;
+                g.read += 1;
+            }
+            return;
+        }
         while g.read < end {
             // SAFETY: `g.read < end` and `src` has `end - src_start` elements at least.
             let cur = unsafe { &mut *src.add(g.read - src_start) };
