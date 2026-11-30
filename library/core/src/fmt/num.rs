@@ -140,7 +140,12 @@ macro_rules! impl_Display {
                     let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];
 
                     // SAFETY: `buf` is always big enough to contain all the digits.
-                    unsafe { f.pad_integral(true, "", self._fmt(&mut buf)) }
+                    let digits = unsafe { self._fmt(&mut buf) };
+                    if f.integral_unpadded() {
+                        // Same output as `pad_integral` without its overhead.
+                        return f.buf.write_str(digits);
+                    }
+                    f.pad_integral(true, "", digits)
                 }
                 #[cfg(feature = "optimize_for_size")]
                 {
@@ -157,11 +162,26 @@ macro_rules! impl_Display {
                 #[cfg(not(feature = "optimize_for_size"))]
                 {
                     const MAX_DEC_N: usize = $Unsigned::MAX.ilog10() as usize + 1;
-                    // Buffer decimals for self with right alignment.
-                    let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];
+                    // Buffer decimals for self with right alignment, plus one
+                    // byte in front for the minus sign.
+                    let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N + 1];
 
                     // SAFETY: `buf` is always big enough to contain all the digits.
-                    unsafe { f.pad_integral(*self >= 0, "", self.unsigned_abs()._fmt(&mut buf)) }
+                    let mut offset = unsafe { self.unsigned_abs()._fmt_inner(&mut buf) };
+                    if f.integral_unpadded() {
+                        // Same output as `pad_integral` without its overhead.
+                        if *self < 0 {
+                            offset -= 1;
+                            // SAFETY: At most MAX_DEC_N digits were written into a buffer
+                            // of MAX_DEC_N + 1 bytes, so `offset` was at least 1 before
+                            // the decrement and is in bounds now.
+                            unsafe { buf.get_unchecked_mut(offset).write(b'-') };
+                        }
+                        // SAFETY: Starting from `offset`, all elements of the slice have been set.
+                        return f.buf.write_str(unsafe { slice_buffer_to_str(&buf, offset) });
+                    }
+                    // SAFETY: Starting from `offset`, all elements of the slice have been set.
+                    f.pad_integral(*self >= 0, "", unsafe { slice_buffer_to_str(&buf, offset) })
                 }
                 #[cfg(feature = "optimize_for_size")]
                 {
@@ -643,7 +663,12 @@ impl fmt::Display for u128 {
         let mut buf = [MaybeUninit::<u8>::uninit(); U128_MAX_DEC_N];
 
         // SAFETY: `buf` is always big enough to contain all the digits.
-        unsafe { f.pad_integral(true, "", self._fmt(&mut buf)) }
+        let digits = unsafe { self._fmt(&mut buf) };
+        if f.integral_unpadded() {
+            // Same output as `pad_integral` without its overhead.
+            return f.buf.write_str(digits);
+        }
+        f.pad_integral(true, "", digits)
     }
 }
 
@@ -651,12 +676,26 @@ impl fmt::Display for u128 {
 impl fmt::Display for i128 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // This is not a typo, we use the maximum number of digits of `u128`, hence why we use
-        // `U128_MAX_DEC_N`.
-        let mut buf = [MaybeUninit::<u8>::uninit(); U128_MAX_DEC_N];
+        // `U128_MAX_DEC_N`. The extra byte in front holds the minus sign.
+        let mut buf = [MaybeUninit::<u8>::uninit(); U128_MAX_DEC_N + 1];
 
-        let is_nonnegative = *self >= 0;
-        // SAFETY: `buf` is always big enough to contain all the digits.
-        unsafe { f.pad_integral(is_nonnegative, "", self.unsigned_abs()._fmt(&mut buf)) }
+        // `u128::_fmt_inner` places digits relative to `U128_MAX_DEC_N`, so it
+        // gets the last `U128_MAX_DEC_N` bytes and the offset is shifted back.
+        // SAFETY: `buf[1..]` is always big enough to contain all the digits.
+        let mut offset = 1 + unsafe { self.unsigned_abs()._fmt_inner(&mut buf[1..]) };
+        if f.integral_unpadded() {
+            // Same output as `pad_integral` without its overhead.
+            if *self < 0 {
+                offset -= 1;
+                // SAFETY: The digits were written into `buf[1..]`, so `offset`
+                // was at least 1 before the decrement and is in bounds now.
+                unsafe { buf.get_unchecked_mut(offset).write(b'-') };
+            }
+            // SAFETY: Starting from `offset`, all elements of the slice have been set.
+            return f.buf.write_str(unsafe { slice_buffer_to_str(&buf, offset) });
+        }
+        // SAFETY: Starting from `offset`, all elements of the slice have been set.
+        f.pad_integral(*self >= 0, "", unsafe { slice_buffer_to_str(&buf, offset) })
     }
 }
 
