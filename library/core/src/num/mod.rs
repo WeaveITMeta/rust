@@ -1862,8 +1862,12 @@ macro_rules! from_str_int_impl {
                                 while let Some((chunk, rest)) = digits.split_first_chunk::<8>() {
                                     let x = eight_decimal_digits(*chunk);
                                     let x = unwrap_or_PIE!(x, InvalidDigit);
-                                    result =
-                                        <$int_ty>::wrapping_mul(result, 100_000_000 as $int_ty);
+                                    // A typed literal: an untyped one would take
+                                    // `$int_ty` and trip `overflowing_literals`
+                                    // for the 8- and 16-bit types, where this
+                                    // branch is never taken.
+                                    const SCALE: u32 = 100_000_000;
+                                    result = <$int_ty>::wrapping_mul(result, SCALE as $int_ty);
                                     result = result.$additive_op(x as $int_ty);
                                     digits = rest;
                                 }
