@@ -1589,6 +1589,30 @@ pub const fn can_not_overflow<T>(radix: u32, is_signed_ty: bool, digits: &[u8]) 
     radix <= 16 && digits.len() <= size_of::<T>() * 2 - is_signed_ty as usize
 }
 
+/// Parses eight ASCII decimal digits (most significant first) at once.
+///
+/// Returns `None` if any byte is outside `b'0'..=b'9'`. The digit check and
+/// the conversion work on all eight bytes as one `u64` (SWAR).
+#[inline(always)]
+const fn eight_decimal_digits(chunk: [u8; 8]) -> Option<u32> {
+    let v = u64::from_le_bytes(chunk);
+    // A digit byte is 0x30..=0x39: its high nibble is 3, and adding 6 keeps
+    // the high nibble 3. Adding 6 carries into the next byte only from a
+    // byte whose high nibble is not 3, which fails the first test anyway.
+    let high = v & 0xF0F0_F0F0_F0F0_F0F0;
+    let high_plus_6 = v.wrapping_add(0x0606_0606_0606_0606) & 0xF0F0_F0F0_F0F0_F0F0;
+    if high | (high_plus_6 >> 4) != 0x3333_3333_3333_3333 {
+        return None;
+    }
+    // Byte 0 holds the most significant digit. Combine neighbouring digits
+    // into two-digit values, then those into the two four-digit halves.
+    let d = v.wrapping_sub(0x3030_3030_3030_3030);
+    let d = d.wrapping_mul(10).wrapping_add(d >> 8);
+    let lo = (d & 0x0000_00FF_0000_00FF).wrapping_mul(100 + (1_000_000 << 32));
+    let hi = ((d >> 16) & 0x0000_00FF_0000_00FF).wrapping_mul(1 + (10_000 << 32));
+    Some((lo.wrapping_add(hi) >> 32) as u32)
+}
+
 #[cfg_attr(not(panic = "immediate-abort"), inline(never))]
 #[cfg_attr(panic = "immediate-abort", inline)]
 #[cold]
@@ -1834,6 +1858,20 @@ macro_rules! from_str_int_impl {
                     // that it produces the same assembly as wrapping ones. See #163099.
                     macro_rules! run_no_check_loop {
                         ($additive_op:ident) => {{
+                            // Decimal input takes eight digits per step while
+                            // eight remain. `can_not_overflow` allows at least
+                            // eight digits only for types of 32 bits or more,
+                            // where 10^8 and an eight-digit value fit.
+                            if radix == 10 && size_of::<$int_ty>() >= 4 {
+                                while let Some((chunk, rest)) = digits.split_first_chunk::<8>() {
+                                    let x = eight_decimal_digits(*chunk);
+                                    let x = unwrap_or_PIE!(x, InvalidDigit);
+                                    result =
+                                        <$int_ty>::wrapping_mul(result, 100_000_000 as $int_ty);
+                                    result = result.$additive_op(x as $int_ty);
+                                    digits = rest;
+                                }
+                            }
                             while let [c, rest @ ..] = digits {
                                 result = <$int_ty>::wrapping_mul(result, radix as _);
                                 let x = unwrap_or_PIE!((*c as char).to_digit(radix), InvalidDigit);
