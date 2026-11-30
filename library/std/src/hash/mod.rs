@@ -82,6 +82,18 @@
 //! ```
 #![stable(feature = "rust1", since = "1.0.0")]
 
+// The AES path needs AES-NI (detected at run time), a little-endian 64-bit
+// target, CPUID (not available inside SGX enclaves) and a real entropy source
+// (l4re derives its keys from addresses).
+#[cfg_attr(
+    all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx"))),
+    path = "aes_prf.rs"
+)]
+#[cfg_attr(
+    not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))),
+    path = "aes_prf_none.rs"
+)]
+mod aes_prf;
 pub(crate) mod random;
 
 #[stable(feature = "rust1", since = "1.0.0")]
@@ -89,3 +101,6 @@ pub use core::hash::*;
 
 #[stable(feature = "std_hash_exports", since = "1.76.0")]
 pub use self::random::{DefaultHasher, RandomState};
+#[cfg(aes_prf_test_hooks)]
+#[unstable(feature = "aes_prf_test_hooks", issue = "none")]
+pub use self::random::{__aes_prf_active, __aes_prf_install_test_secrets};
