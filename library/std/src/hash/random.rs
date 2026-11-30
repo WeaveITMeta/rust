@@ -154,7 +154,10 @@ impl BuildHasher for RandomState {
     )]
     #[inline]
     fn build_hasher(&self) -> DefaultHasher {
-        debug_assert!(aes_prf::mode_is_final(), "RandomState created before the hashing mode was final");
+        debug_assert!(
+            aes_prf::mode_is_final(),
+            "RandomState created before the hashing mode was final"
+        );
         match aes_prf::secrets() {
             Some(s) => DefaultHasher(Inner::Short(Short::new(s, self.k0, self.k1))),
             None => DefaultHasher(Inner::Sip(SipHasher13::new_with_keys(self.k0, self.k1))),
@@ -173,7 +176,10 @@ impl BuildHasher for RandomState {
         // Each arm hashes through a hasher type of its own, so `T::hash` is
         // instantiated once per mode and the AES arm starts from a statically
         // known empty state instead of a run-time mode tag.
-        debug_assert!(aes_prf::mode_is_final(), "RandomState created before the hashing mode was final");
+        debug_assert!(
+            aes_prf::mode_is_final(),
+            "RandomState created before the hashing mode was final"
+        );
         match aes_prf::secrets() {
             Some(s) => {
                 let mut h = AesFirst(Inner::Short(Short::new(s, self.k0, self.k1)));

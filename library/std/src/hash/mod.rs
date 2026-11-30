@@ -99,8 +99,8 @@ pub(crate) mod random;
 #[stable(feature = "rust1", since = "1.0.0")]
 pub use core::hash::*;
 
-#[stable(feature = "std_hash_exports", since = "1.76.0")]
-pub use self::random::{DefaultHasher, RandomState};
 #[cfg(aes_prf_test_hooks)]
 #[unstable(feature = "aes_prf_test_hooks", issue = "none")]
 pub use self::random::{__aes_prf_active, __aes_prf_install_test_secrets};
+#[stable(feature = "std_hash_exports", since = "1.76.0")]
+pub use self::random::{DefaultHasher, RandomState};
