@@ -16,6 +16,14 @@ fn main() {
     // Needed for `#![doc(auto_cfg(hide(no_global_oom_handling)))]` attribute.
     println!("cargo::rustc-check-cfg=cfg(no_global_oom_handling)");
 
+    // Test-only configurations of the default hasher: such a std can install
+    // and read back hash keys, so it must never be shipped.
+    for cfg in ["aes_prf_test_hooks", "aes_prf_force_fallback"] {
+        if env::var_os(format!("CARGO_CFG_{}", cfg.to_uppercase())).is_some() {
+            println!("cargo:warning=std built with `--cfg {cfg}`: test-only, do not ship");
+        }
+    }
+
     println!("cargo:rustc-check-cfg=cfg(restricted_std)");
     if target_os == "linux"
         || target_os == "android"

@@ -9,7 +9,8 @@
 //! domain tweak `T16`. Each `RandomState` holds a 16-byte per-map key
 //! `T = AES_{K_T}(ctr || tid)`, where `ctr` is a per-thread counter and `tid`
 //! the `ThreadId` (both little-endian `u64`), so no two maps in a process get
-//! the same `T`. With `X` read as a little-endian 128-bit block and `low64`
+//! the same `T`. (After `fork`, parent and child continue the same sequence,
+//! as they did with the old `k0 + 1` keys.) With `X` read as a little-endian 128-bit block and `low64`
 //! the first eight output bytes as a little-endian `u64`:
 //!
 //! * `len(M) <= 15`: `X = M || 0* || len(M)` (zero-padded to 15 bytes, the
@@ -29,14 +30,18 @@
 //! # Initialisation
 //!
 //! The secrets are created lazily by the first `RandomState::new` in the
-//! process and published lock-free: each initialising thread builds a
-//! complete `Secrets` in a slot of its own and then races to publish a
-//! pointer to it with one compare-exchange. No thread waits for another
-//! (unless more than `SLOTS.len()` threads initialise at the same moment), so
-//! there is no lock in any path, nothing to deadlock in a forked child, and a
-//! re-entrant call from inside the OS RNG would simply initialise again. The
-//! hash path itself never allocates, never touches TLS and never blocks: it
-//! is one `Acquire` load of the published pointer.
+//! process (every `RandomState` is created after this decision is final, see
+//! `RandomState`) and published without a lock of their own: each
+//! initialising thread builds a complete `Secrets` in a slot of its own and
+//! then races to publish a pointer to it with one compare-exchange. A thread
+//! only waits for another when all `SLOTS.len()` slots are claimed and none is
+//! written yet (see `publish` for when that wait can fail to end). The
+//! initialisation calls `hashmap_random_keys`, which on some platforms takes
+//! a lock of its own (on Linux, a `OnceLock`-guarded `/dev/urandom` fallback
+//! when `getrandom` is unavailable). A re-entrant call from inside the OS RNG
+//! would initialise again in another slot. The hash path itself never
+//! allocates, never touches TLS and never blocks: it is one `Acquire` load of
+//! the published pointer.
 #![cfg_attr(target_feature = "aes", allow(unused_unsafe))]
 
 use crate::arch::x86_64::*;
@@ -164,11 +169,6 @@ impl Secrets {
         }
     }
 
-    #[inline(always)]
-    pub(super) fn t16(&self) -> u128 {
-        self.t16
-    }
-
     /// `low64(AES_K(x))`.
     #[inline(always)]
     pub(super) fn prf_lo(&self, x: u128) -> u64 {
@@ -184,74 +184,132 @@ impl Secrets {
     }
 }
 
-struct Slot(UnsafeCell<MaybeUninit<Secrets>>);
+/// A slot for one initialiser's secrets. `ready` is set (with `Release`)
+/// once `secrets` is fully written, so that any thread, not only the owner,
+/// may publish it.
+struct Slot {
+    secrets: UnsafeCell<MaybeUninit<Secrets>>,
+    ready: AtomicBool,
+}
 
-// SAFETY: each slot is written by exactly one thread, the one that claimed its
-// index from `NEXT`, before a pointer to it is published; after publication
-// it is only read, and it is never written again.
+// SAFETY: `secrets` is written by exactly one thread, the one that claimed the
+// slot's index from `NEXT`, and only before `ready` is set. Every other access
+// is a read that happens after an `Acquire` load observed `ready` (or a
+// published pointer, which is only ever a pointer to a ready slot), and the
+// slot is never written again.
 unsafe impl Sync for Slot {}
 
-const EMPTY: Slot = Slot(UnsafeCell::new(MaybeUninit::uninit()));
-static SLOTS: [Slot; 4] = [EMPTY, EMPTY, EMPTY, EMPTY];
+const EMPTY: Slot =
+    Slot { secrets: UnsafeCell::new(MaybeUninit::uninit()), ready: AtomicBool::new(false) };
+/// More slots than initialisers that plausibly race: a thread only ever waits
+/// when all of them have been claimed and none has finished writing.
+static SLOTS: [Slot; 8] = [EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY];
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static PUBLISHED: AtomicPtr<Secrets> = AtomicPtr::new(crate::ptr::null_mut());
-/// Set if the known-answer test ever failed, so that later `RandomState`s do
-/// not repeat the attempt. The decision is the same every time: the test is
-/// deterministic.
-static DISABLED: AtomicBool = AtomicBool::new(false);
+/// Set once this process is known to hash with SipHash-1-3 forever: no AES
+/// support, or a failed known-answer test (which is deterministic). Checked
+/// inline in `secrets_or_init`, so such processes do not call `init` for every
+/// new map.
+static SIPHASH_FOREVER: AtomicBool = AtomicBool::new(false);
 
 /// The published secrets, or `None` while none exist (no AES support, or no
 /// `RandomState` created yet).
 #[inline(always)]
 pub(super) fn secrets() -> Option<&'static Secrets> {
     let p = PUBLISHED.load(Ordering::Acquire);
-    // SAFETY: a non-null pointer was published with `Release` ordering after
-    // the slot it points to was fully written, and that slot is never written
-    // again, so it is valid for reads for the rest of the process.
+    // SAFETY: a non-null pointer is only ever a pointer to a slot whose
+    // `ready` flag was set (with `Release`, after the slot was fully written)
+    // before the pointer was published with `Release`; the slot is never
+    // written again, so it is valid for reads for the rest of the process.
     if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+/// Publishes the first ready slot found, if nothing is published yet.
+fn publish_any_ready() -> Option<&'static Secrets> {
+    for slot in &SLOTS {
+        if slot.ready.load(Ordering::Acquire) {
+            let p = slot.secrets.get().cast::<Secrets>();
+            return match PUBLISHED.compare_exchange(
+                crate::ptr::null_mut(),
+                p,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                // SAFETY: `ready` was observed with `Acquire`, so the slot is
+                // fully written, and it is never written again.
+                Ok(_) => Some(unsafe { &*p }),
+                // SAFETY: see `secrets`.
+                Err(w) => Some(unsafe { &*w }),
+            };
+        }
+    }
+    None
 }
 
 /// Publishes `s` unless another thread published first. `Ok` if `s` itself
 /// was published, `Err` with the winner otherwise.
+///
+/// Lock-free in the common case: a thread that finds a free slot never waits
+/// for another thread. A thread that finds all `SLOTS.len()` slots claimed
+/// publishes any slot that is ready (any thread may complete another's
+/// publication), and only if none is ready yet does it wait, spinning and then
+/// yielding, for one of the slot owners to finish copying its secrets into its
+/// slot. That wait never ends if every slot owner stops inside that copy: all
+/// of them suspended or killed there, a `fork` taken while all eight copies
+/// were in flight (the child then has no such threads), or a signal handler
+/// that calls `RandomState::new` on a slot owner's thread while all other
+/// slots are also claimed. Each needs eight threads initialising at the same
+/// moment.
 fn publish(s: Secrets) -> Result<&'static Secrets, &'static Secrets> {
-    let i = NEXT.fetch_add(1, Ordering::Relaxed);
+    // Check before claiming, so `NEXT` cannot wrap however often this runs:
+    // it only grows while it is below `SLOTS.len()`, by at most the number of
+    // threads that are inside this function at once.
+    let i = NEXT.load(Ordering::Relaxed);
+    let i = if i < SLOTS.len() { NEXT.fetch_add(1, Ordering::Relaxed) } else { i };
     let Some(slot) = SLOTS.get(i) else {
-        // More concurrent initialisers than slots: one of the slot owners is
-        // about to publish, which needs no further help from anyone.
+        let mut spins = 0u32;
         loop {
-            if let Some(w) = secrets() {
+            if let Some(w) = secrets().or_else(publish_any_ready) {
                 return Err(w);
             }
-            crate::hint::spin_loop();
+            if spins < 64 {
+                spins += 1;
+                crate::hint::spin_loop();
+            } else {
+                crate::thread::yield_now();
+            }
         }
     };
-    let slot = slot.0.get();
-    // SAFETY: `fetch_add` handed index `i` to this call only, and nothing
-    // reads the slot before the pointer to it is published below.
-    unsafe { (*slot).write(s) };
-    match PUBLISHED.compare_exchange(
-        crate::ptr::null_mut(),
-        slot.cast(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
+    let p = slot.secrets.get().cast::<Secrets>();
+    // SAFETY: `fetch_add` handed index `i` to this call only, and no thread
+    // reads the slot before `ready` is set below.
+    unsafe { p.write(s) };
+    slot.ready.store(true, Ordering::Release);
+    match PUBLISHED.compare_exchange(crate::ptr::null_mut(), p, Ordering::AcqRel, Ordering::Acquire)
+    {
         // SAFETY: the slot was fully written above and is never written again.
-        Ok(_) => Ok(unsafe { &*slot.cast::<Secrets>() }),
+        Ok(_) => Ok(unsafe { &*p }),
         // SAFETY: see `secrets`.
-        Err(p) => Err(unsafe { &*p }),
+        Err(w) => Err(unsafe { &*w }),
     }
 }
 
 /// Returns the secrets, creating them if this is the first call in the
-/// process. `None` means this process uses SipHash-1-3 for every map.
+/// process. `None` means this process uses SipHash-1-3 for every map, and
+/// then it does for the rest of the process: the decision is made once.
 #[inline]
 pub(super) fn secrets_or_init() -> Option<&'static Secrets> {
-    secrets().or_else(init)
+    match secrets() {
+        Some(s) => Some(s),
+        None if SIPHASH_FOREVER.load(Ordering::Relaxed) => None,
+        None => init(),
+    }
 }
 
 #[cold]
 fn init() -> Option<&'static Secrets> {
-    if !aes_available() || DISABLED.load(Ordering::Relaxed) {
+    if !aes_available() {
+        SIPHASH_FOREVER.store(true, Ordering::Relaxed);
         return None;
     }
     let mut raw = [0u8; RAW_LEN];
@@ -263,14 +321,79 @@ fn init() -> Option<&'static Secrets> {
     match Secrets::from_raw(&raw) {
         Some(s) => Some(publish(s).unwrap_or_else(|w| w)),
         None => {
-            DISABLED.store(true, Ordering::Relaxed);
+            SIPHASH_FOREVER.store(true, Ordering::Relaxed);
             None
         }
     }
+}
+
+/// Debug check of the invariant that makes a hasher's mode consistent: once
+/// any `RandomState` exists, either secrets are published or the process is
+/// on SipHash forever.
+#[inline]
+pub(super) fn mode_is_final() -> bool {
+    secrets().is_some() || SIPHASH_FOREVER.load(Ordering::Relaxed)
 }
 
 /// Test hook: install known secrets before any `RandomState` exists.
 #[cfg(aes_prf_test_hooks)]
 pub(super) fn install_test_secrets(raw: &[u8; RAW_LEN]) -> bool {
     secrets().is_none() && Secrets::from_raw(raw).is_some_and(|s| publish(s).is_ok())
+}
+
+/// The state of a hasher in AES mode: at most 16 buffered bytes.
+#[derive(Clone, Copy)]
+pub(super) struct Short {
+    secrets: &'static Secrets,
+    /// The map's 16-byte key `T`: the AES tweak here, the SipHash key after a
+    /// spill.
+    key: u128,
+    /// The bytes written so far, little-endian packed; bytes `len..` are 0.
+    buf: u128,
+    /// `0..=16`.
+    len: usize,
+}
+
+impl Short {
+    #[inline(always)]
+    pub(super) fn new(secrets: &'static Secrets, k0: u64, k1: u64) -> Short {
+        Short { secrets, key: k0 as u128 | (k1 as u128) << 64, buf: 0, len: 0 }
+    }
+
+    /// Appends `n` bytes held little-endian in `v` (zero above byte `n`) if
+    /// the total stays at most 16; returns `false`, changing nothing, if not.
+    #[inline(always)]
+    pub(super) fn try_push(&mut self, v: u128, n: usize) -> bool {
+        if self.len + n > 16 {
+            return false;
+        }
+        // A shift of 128 needs `len == 16`, hence `n == 0` and `v == 0`: the
+        // wrapping shift then leaves `buf` alone.
+        self.buf |= v.wrapping_shl(8 * self.len as u32);
+        self.len += n;
+        true
+    }
+
+    /// The map's key as SipHash keys `(k0, k1)`.
+    #[inline(always)]
+    pub(super) fn sip_keys(&self) -> (u64, u64) {
+        (self.key as u64, (self.key >> 64) as u64)
+    }
+
+    /// The bytes written so far.
+    #[inline(always)]
+    pub(super) fn buffered(&self) -> ([u8; 16], usize) {
+        (self.buf.to_le_bytes(), self.len)
+    }
+
+    #[inline(always)]
+    pub(super) fn finish(&self) -> u64 {
+        let x = if self.len == 16 {
+            self.buf ^ self.secrets.t16
+        } else {
+            // `len <= 15`: byte 15 is free and carries the length.
+            self.buf | (self.len as u128) << 120
+        };
+        self.secrets.prf_lo(x ^ self.key)
+    }
 }
