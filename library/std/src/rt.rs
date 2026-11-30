@@ -26,6 +26,12 @@ use crate::sync::Once;
 use crate::thread::{self, main_thread};
 use crate::{mem, panic, sys};
 
+/// Marks every binary that links this build of the standard library, so that a shipped
+/// (even stripped) binary can be identified by a plain byte search for `weave-std/`.
+/// Never read at run time; `used(linker)` keeps it through linker garbage collection.
+#[used(linker)]
+static WEAVE_STD_ID: &[u8] = concat!("weave-std/1.100.0/", env!("WEAVE_STD_ID")).as_bytes();
+
 // This function is needed by the panic runtime.
 #[cfg(not(test))]
 #[rustc_std_internal_symbol]
