@@ -1824,6 +1824,8 @@ impl<'a> Formatter<'a> {
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
     pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
+        // NOTE: The decimal `Display` impls in `num.rs` skip this function when
+        // `integral_unpadded` holds; keep the two in sync.
         let mut width = buf.len();
 
         let mut sign = None;
@@ -1875,6 +1877,15 @@ impl<'a> Formatter<'a> {
             self.buf.write_str(buf)?;
             post_padding.write(self)
         }
+    }
+
+    /// Returns `true` when `pad_integral(is_nonnegative, "", digits)` writes
+    /// nothing but an optional `-` followed by `digits`: there is no `+` flag
+    /// and no width, so fill, alignment and zero-padding cannot apply and the
+    /// empty prefix makes `#` irrelevant. Precision is ignored for integers.
+    #[inline]
+    pub(crate) fn integral_unpadded(&self) -> bool {
+        self.options.flags & flags::SIGN_PLUS_FLAG == 0 && self.options.width == 0
     }
 
     /// Takes a string slice and emits it to the internal buffer after applying
