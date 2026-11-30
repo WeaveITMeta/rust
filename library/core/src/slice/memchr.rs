@@ -3,7 +3,9 @@
 
 use crate::intrinsics::const_eval_select;
 
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 const LO_USIZE: usize = usize::repeat_u8(0x01);
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 const HI_USIZE: usize = usize::repeat_u8(0x80);
 const USIZE_BYTES: usize = size_of::<usize>();
 
@@ -14,6 +16,7 @@ const USIZE_BYTES: usize = size_of::<usize>();
 /// "The idea is to subtract one from each of the bytes and then look for
 /// bytes where the borrow propagated all the way to the most significant
 /// bit."
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 #[inline]
 const fn contains_zero_byte(x: usize) -> bool {
     x.wrapping_sub(LO_USIZE) & !x & HI_USIZE != 0
@@ -58,68 +61,256 @@ const fn memchr_aligned(x: u8, text: &[u8]) -> Option<usize> {
         if const {
             memchr_naive(x, text)
         } else {
-            // Scan for a single byte value by reading two `usize` words at a time.
-            //
-            // Split `text` in three parts
-            // - unaligned initial part, before the first word aligned address in text
-            // - body, scan by 2 words at a time
-            // - the last remaining part, < 2 word size
-
-            // search up to an aligned boundary
-            let len = text.len();
-            let ptr = text.as_ptr();
-            let mut offset = ptr.align_offset(USIZE_BYTES);
-
-            if offset > 0 {
-                offset = offset.min(len);
-                let slice = &text[..offset];
-                if let Some(index) = memchr_naive(x, slice) {
-                    return Some(index);
-                }
-            }
-
-            // search the body of the text
-            let repeated_x = usize::repeat_u8(x);
-            while offset <= len - 2 * USIZE_BYTES {
-                // SAFETY: the while's predicate guarantees a distance of at least 2 * usize_bytes
-                // between the offset and the end of the slice.
-                unsafe {
-                    let u = *(ptr.add(offset) as *const usize);
-                    let v = *(ptr.add(offset + USIZE_BYTES) as *const usize);
-
-                    // break if there is a matching byte
-                    let zu = contains_zero_byte(u ^ repeated_x);
-                    let zv = contains_zero_byte(v ^ repeated_x);
-                    if zu || zv {
-                        break;
-                    }
-                }
-                offset += USIZE_BYTES * 2;
-            }
-
-            // Find the byte after the point the body loop stopped.
-            // FIXME(const-hack): Use `?` instead.
-            // FIXME(const-hack, fee1-dead): use range slicing
-            let slice =
-            // SAFETY: offset is within bounds
-                unsafe { super::from_raw_parts(text.as_ptr().add(offset), text.len() - offset) };
-            if let Some(i) = memchr_naive(x, slice) { Some(offset + i) } else { None }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            { memchr_sse2(x, text) }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            { memchr_swar(x, text) }
         }
     )
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+#[inline]
+fn memchr_swar(x: u8, text: &[u8]) -> Option<usize> {
+    // Scan for a single byte value by reading two `usize` words at a time.
+    //
+    // Split `text` in three parts
+    // - unaligned initial part, before the first word aligned address in text
+    // - body, scan by 2 words at a time
+    // - the last remaining part, < 2 word size
+
+    // search up to an aligned boundary
+    let len = text.len();
+    let ptr = text.as_ptr();
+    let mut offset = ptr.align_offset(USIZE_BYTES);
+
+    if offset > 0 {
+        offset = offset.min(len);
+        let slice = &text[..offset];
+        if let Some(index) = memchr_naive(x, slice) {
+            return Some(index);
+        }
+    }
+
+    // search the body of the text
+    let repeated_x = usize::repeat_u8(x);
+    while offset <= len - 2 * USIZE_BYTES {
+        // SAFETY: the while's predicate guarantees a distance of at least 2 * usize_bytes
+        // between the offset and the end of the slice.
+        unsafe {
+            let u = *(ptr.add(offset) as *const usize);
+            let v = *(ptr.add(offset + USIZE_BYTES) as *const usize);
+
+            // break if there is a matching byte
+            let zu = contains_zero_byte(u ^ repeated_x);
+            let zv = contains_zero_byte(v ^ repeated_x);
+            if zu || zv {
+                break;
+            }
+        }
+        offset += USIZE_BYTES * 2;
+    }
+
+    // Find the byte after the point the body loop stopped.
+    // FIXME(const-hack): Use `?` instead.
+    // FIXME(const-hack, fee1-dead): use range slicing
+    let slice =
+    // SAFETY: offset is within bounds
+        unsafe { super::from_raw_parts(text.as_ptr().add(offset), text.len() - offset) };
+    if let Some(i) = memchr_naive(x, slice) { Some(offset + i) } else { None }
 }
 
 /// Returns the last index matching the byte `x` in `text`.
 #[inline]
 #[must_use]
 pub fn memrchr(x: u8, text: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let result = memrchr_sse2(x, text);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     let result = memrchr_aligned(x, text);
     if let Some(index) = result {
-        // SAFETY: `memrchr_aligned` only returns the index of a matching byte in `text`.
+        // SAFETY: both implementations only return the index of a matching byte in `text`.
         unsafe { crate::hint::assert_unchecked(index < text.len()) };
     }
     result
 }
 
+/// Number of bytes in one SSE2 vector.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+const VECTOR_BYTES: usize = 16;
+
+/// Forward search, 16 bytes per step with SSE2 (baseline on `x86_64`).
+///
+/// Every load stays inside `text`. The first and the last vector are unaligned
+/// loads at the very start and the very end of the slice, and the vectors in
+/// between are aligned. The first and last loads may overlap the aligned ones;
+/// overlapping bytes were already found unequal to `x`, so they never set a
+/// mask bit and the masks need no shifting.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn memchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
+    use crate::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_load_si128, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8,
+    };
+
+    let len = text.len();
+    if len < VECTOR_BYTES {
+        return memchr_naive(x, text);
+    }
+    // A hit on the very first byte (adjacent delimiters) is common. A scalar
+    // compare answers it through branch prediction, so a caller that restarts
+    // the search right after each hit does not wait on the vector compare.
+    if text[0] == x {
+        return Some(0);
+    }
+    let ptr = text.as_ptr();
+
+    // SAFETY: SSE2 is enabled at compile time. Every load reads the 16 bytes
+    // at `ptr.add(i)` for an `i` with `i + 16 <= len`, so it stays inside
+    // `text`; the aligned loads use an `i` for which `ptr.add(i)` is 16-byte
+    // aligned.
+    unsafe {
+        let needle = _mm_set1_epi8(x as i8);
+
+        let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.cast()), needle));
+        if mask != 0 {
+            return Some(mask.trailing_zeros() as usize);
+        }
+
+        // Continue at the first 16-byte aligned address after `ptr`; the load
+        // above covered every byte before it. `i` is in `1..=16`, so `i <= len`.
+        let mut i = VECTOR_BYTES - (ptr.addr() & (VECTOR_BYTES - 1));
+
+        while len - i >= 4 * VECTOR_BYTES {
+            let p = ptr.add(i);
+            let a = _mm_cmpeq_epi8(_mm_load_si128(p.cast::<__m128i>()), needle);
+            let b = _mm_cmpeq_epi8(_mm_load_si128(p.add(VECTOR_BYTES).cast::<__m128i>()), needle);
+            let c =
+                _mm_cmpeq_epi8(_mm_load_si128(p.add(2 * VECTOR_BYTES).cast::<__m128i>()), needle);
+            let d =
+                _mm_cmpeq_epi8(_mm_load_si128(p.add(3 * VECTOR_BYTES).cast::<__m128i>()), needle);
+            if _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d))) != 0 {
+                // Byte `k` of the 64-byte block is bit `k` of the combined mask.
+                let mask = (_mm_movemask_epi8(a) as u32 as u64)
+                    | (_mm_movemask_epi8(b) as u32 as u64) << 16
+                    | (_mm_movemask_epi8(c) as u32 as u64) << 32
+                    | (_mm_movemask_epi8(d) as u32 as u64) << 48;
+                return Some(i + mask.trailing_zeros() as usize);
+            }
+            i += 4 * VECTOR_BYTES;
+        }
+
+        while len - i >= VECTOR_BYTES {
+            let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_load_si128(ptr.add(i).cast::<__m128i>()),
+                needle,
+            ));
+            if mask != 0 {
+                return Some(i + mask.trailing_zeros() as usize);
+            }
+            i += VECTOR_BYTES;
+        }
+
+        if i < len {
+            // Fewer than 16 bytes are left: load the last 16 bytes of `text`.
+            let tail = len - VECTOR_BYTES;
+            let mask =
+                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(tail).cast()), needle));
+            if mask != 0 {
+                return Some(tail + mask.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+}
+
+/// Reverse search, the mirror image of [`memchr_sse2`].
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn memrchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
+    use crate::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_load_si128, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8,
+    };
+
+    let len = text.len();
+    if len < VECTOR_BYTES {
+        return text.iter().rposition(|&b| b == x);
+    }
+    // See `memchr_sse2`: answer a hit on the last byte with a scalar compare.
+    if text[len - 1] == x {
+        return Some(len - 1);
+    }
+    let ptr = text.as_ptr();
+
+    // Index of the highest set bit of a non-zero 16-bit movemask.
+    #[inline(always)]
+    fn last_bit(mask: i32) -> usize {
+        31 - (mask as u32).leading_zeros() as usize
+    }
+
+    // SAFETY: SSE2 is enabled at compile time. Every load reads the 16 bytes
+    // at `ptr.add(i)` for an `i` with `i + 16 <= len`, so it stays inside
+    // `text`; the aligned loads use an `i` for which `ptr.add(i)` is 16-byte
+    // aligned.
+    unsafe {
+        let needle = _mm_set1_epi8(x as i8);
+
+        let last = len - VECTOR_BYTES;
+        let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(last).cast()), needle));
+        if mask != 0 {
+            return Some(last + last_bit(mask));
+        }
+
+        // Continue below the lowest 16-byte aligned address at or after
+        // `ptr.add(last)`; the load above covered every byte from there to the
+        // end. `end` is in `last..last + 16`, so `end < len`.
+        let mut end = last
+            + ((VECTOR_BYTES - ((ptr.addr() + last) & (VECTOR_BYTES - 1))) & (VECTOR_BYTES - 1));
+
+        while end >= 4 * VECTOR_BYTES {
+            let p = ptr.add(end - 4 * VECTOR_BYTES);
+            let a = _mm_cmpeq_epi8(_mm_load_si128(p.cast::<__m128i>()), needle);
+            let b = _mm_cmpeq_epi8(_mm_load_si128(p.add(VECTOR_BYTES).cast::<__m128i>()), needle);
+            let c =
+                _mm_cmpeq_epi8(_mm_load_si128(p.add(2 * VECTOR_BYTES).cast::<__m128i>()), needle);
+            let d =
+                _mm_cmpeq_epi8(_mm_load_si128(p.add(3 * VECTOR_BYTES).cast::<__m128i>()), needle);
+            if _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d))) != 0 {
+                // Byte `k` of the 64-byte block is bit `k` of the combined mask.
+                let mask = (_mm_movemask_epi8(a) as u32 as u64)
+                    | (_mm_movemask_epi8(b) as u32 as u64) << 16
+                    | (_mm_movemask_epi8(c) as u32 as u64) << 32
+                    | (_mm_movemask_epi8(d) as u32 as u64) << 48;
+                return Some(end - 1 - mask.leading_zeros() as usize);
+            }
+            end -= 4 * VECTOR_BYTES;
+        }
+
+        while end >= VECTOR_BYTES {
+            end -= VECTOR_BYTES;
+            let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_load_si128(ptr.add(end).cast::<__m128i>()),
+                needle,
+            ));
+            if mask != 0 {
+                return Some(end + last_bit(mask));
+            }
+        }
+
+        if end > 0 {
+            // Fewer than 16 bytes are left: load the first 16 bytes of `text`.
+            let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.cast()), needle));
+            if mask != 0 {
+                return Some(last_bit(mask));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 fn memrchr_aligned(x: u8, text: &[u8]) -> Option<usize> {
     // Scan for a single byte value by reading two `usize` words at a time.
     //
