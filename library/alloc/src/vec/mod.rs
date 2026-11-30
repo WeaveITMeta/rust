@@ -2513,6 +2513,40 @@ impl<T, A: Allocator> Vec<T, A> {
         // SAFETY: previous `read` is always less than original_len.
         unsafe { ptr::drop_in_place(&mut *g.v.as_mut_ptr().add(read)) };
 
+        // For small elements without drop glue the loop is branch-free on the
+        // result of `f`: every element is copied into the hole at `g.write`, and
+        // `g.write` advances only if the element is kept. A rejected element's
+        // bytes are later overwritten or end up past the new length. This avoids
+        // a mispredicted branch per element when the predicate's result is not
+        // predictable.
+        //
+        // The branch-free loop stores every element, so a predicate that rejects
+        // everything pays one store per element that the branchy loop skips.
+        // Measured on x86-64: that cost stays in the noise for 2 to 8 byte
+        // elements, but 16 and 32 byte elements (wider copies) and 1 byte
+        // elements (one byte store per element) regress clearly when nothing
+        // is kept.
+        if !mem::needs_drop::<T>()
+            && mem::size_of::<T>() >= 2
+            && mem::size_of::<T>() <= mem::size_of::<usize>()
+        {
+            while g.read < g.original_len {
+                // SAFETY: `g.read < original_len`.
+                let cur = unsafe { g.v.as_mut_ptr().add(g.read) };
+                // SAFETY: `cur` is initialized and exclusively accessible. If `f` panics,
+                // nothing has been copied yet and the guard sees `cur` as unchecked.
+                let keep = f(unsafe { &mut *cur });
+                // SAFETY: `g.write < g.read < original_len`, so the hole and `cur` are
+                // different slots and don't overlap. `cur` is copied even if it was
+                // rejected: `T` has no drop glue, so a rejected element needs no drop and
+                // its copy in the hole is dead bytes that the next copy overwrites or that
+                // lie past the final length. `cur` itself is not read again.
+                unsafe { ptr::copy_nonoverlapping(cur, g.v.as_mut_ptr().add(g.write), 1) };
+                g.write += keep as usize;
+                g.read += 1;
+            }
+        }
+
         while g.read < g.original_len {
             // SAFETY: `read` is always less than original_len.
             let cur = unsafe { &mut *g.v.as_mut_ptr().add(g.read) };
