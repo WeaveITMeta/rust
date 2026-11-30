@@ -141,17 +141,18 @@ const VECTOR_BYTES: usize = 16;
 
 /// Forward search, 16 bytes per step with SSE2 (baseline on `x86_64`).
 ///
-/// Every load stays inside `text`. The first and the last vector are unaligned
-/// loads at the very start and the very end of the slice, and the vectors in
-/// between are aligned. The first and last loads may overlap the aligned ones;
-/// overlapping bytes were already found unequal to `x`, so they never set a
-/// mask bit and the masks need no shifting.
+/// Every load stays inside `text`. The first and the last vector are loaded
+/// from the very start and the very end of the slice; the vectors in between
+/// step from the first 16-byte aligned address, which only keeps those loads
+/// from splitting cache lines. All loads are unaligned loads, so no load
+/// depends on that alignment for correctness. The first and last loads may
+/// overlap the ones in between; overlapping bytes were already found unequal
+/// to `x`, so they never set a mask bit and the masks need no shifting.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 fn memchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
     use crate::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_load_si128, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8,
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     };
 
     let len = text.len();
@@ -166,10 +167,9 @@ fn memchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
     }
     let ptr = text.as_ptr();
 
-    // SAFETY: SSE2 is enabled at compile time. Every load reads the 16 bytes
-    // at `ptr.add(i)` for an `i` with `i + 16 <= len`, so it stays inside
-    // `text`; the aligned loads use an `i` for which `ptr.add(i)` is 16-byte
-    // aligned.
+    // SAFETY: SSE2 is enabled at compile time. Every load is an unaligned load
+    // (no alignment requirement) of the 16 bytes at `ptr.add(i)` for an `i`
+    // with `i + 16 <= len`, so it stays inside `text`.
     unsafe {
         let needle = _mm_set1_epi8(x as i8);
 
@@ -178,18 +178,19 @@ fn memchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
             return Some(mask.trailing_zeros() as usize);
         }
 
-        // Continue at the first 16-byte aligned address after `ptr`; the load
-        // above covered every byte before it. `i` is in `1..=16`, so `i <= len`.
+        // Continue at the first 16-byte aligned address after `ptr`, only to
+        // avoid cache-line splits; the load above covered every byte before
+        // it. `i` is in `1..=16`, so `i <= len`.
         let mut i = VECTOR_BYTES - (ptr.addr() & (VECTOR_BYTES - 1));
 
         while len - i >= 4 * VECTOR_BYTES {
             let p = ptr.add(i);
-            let a = _mm_cmpeq_epi8(_mm_load_si128(p.cast::<__m128i>()), needle);
-            let b = _mm_cmpeq_epi8(_mm_load_si128(p.add(VECTOR_BYTES).cast::<__m128i>()), needle);
+            let a = _mm_cmpeq_epi8(_mm_loadu_si128(p.cast::<__m128i>()), needle);
+            let b = _mm_cmpeq_epi8(_mm_loadu_si128(p.add(VECTOR_BYTES).cast::<__m128i>()), needle);
             let c =
-                _mm_cmpeq_epi8(_mm_load_si128(p.add(2 * VECTOR_BYTES).cast::<__m128i>()), needle);
+                _mm_cmpeq_epi8(_mm_loadu_si128(p.add(2 * VECTOR_BYTES).cast::<__m128i>()), needle);
             let d =
-                _mm_cmpeq_epi8(_mm_load_si128(p.add(3 * VECTOR_BYTES).cast::<__m128i>()), needle);
+                _mm_cmpeq_epi8(_mm_loadu_si128(p.add(3 * VECTOR_BYTES).cast::<__m128i>()), needle);
             if _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d))) != 0 {
                 // Byte `k` of the 64-byte block is bit `k` of the combined mask.
                 let mask = (_mm_movemask_epi8(a) as u32 as u64)
@@ -203,7 +204,7 @@ fn memchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
 
         while len - i >= VECTOR_BYTES {
             let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_load_si128(ptr.add(i).cast::<__m128i>()),
+                _mm_loadu_si128(ptr.add(i).cast::<__m128i>()),
                 needle,
             ));
             if mask != 0 {
@@ -230,8 +231,7 @@ fn memchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
 #[inline]
 fn memrchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
     use crate::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_load_si128, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8,
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     };
 
     let len = text.len();
@@ -250,10 +250,9 @@ fn memrchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
         31 - (mask as u32).leading_zeros() as usize
     }
 
-    // SAFETY: SSE2 is enabled at compile time. Every load reads the 16 bytes
-    // at `ptr.add(i)` for an `i` with `i + 16 <= len`, so it stays inside
-    // `text`; the aligned loads use an `i` for which `ptr.add(i)` is 16-byte
-    // aligned.
+    // SAFETY: SSE2 is enabled at compile time. Every load is an unaligned load
+    // (no alignment requirement) of the 16 bytes at `ptr.add(i)` for an `i`
+    // with `i + 16 <= len`, so it stays inside `text`.
     unsafe {
         let needle = _mm_set1_epi8(x as i8);
 
@@ -264,19 +263,20 @@ fn memrchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
         }
 
         // Continue below the lowest 16-byte aligned address at or after
-        // `ptr.add(last)`; the load above covered every byte from there to the
-        // end. `end` is in `last..last + 16`, so `end < len`.
+        // `ptr.add(last)`, only to avoid cache-line splits; the load above
+        // covered every byte from there to the end. `end` is in
+        // `last..last + 16`, so `end < len`.
         let mut end = last
             + ((VECTOR_BYTES - ((ptr.addr() + last) & (VECTOR_BYTES - 1))) & (VECTOR_BYTES - 1));
 
         while end >= 4 * VECTOR_BYTES {
             let p = ptr.add(end - 4 * VECTOR_BYTES);
-            let a = _mm_cmpeq_epi8(_mm_load_si128(p.cast::<__m128i>()), needle);
-            let b = _mm_cmpeq_epi8(_mm_load_si128(p.add(VECTOR_BYTES).cast::<__m128i>()), needle);
+            let a = _mm_cmpeq_epi8(_mm_loadu_si128(p.cast::<__m128i>()), needle);
+            let b = _mm_cmpeq_epi8(_mm_loadu_si128(p.add(VECTOR_BYTES).cast::<__m128i>()), needle);
             let c =
-                _mm_cmpeq_epi8(_mm_load_si128(p.add(2 * VECTOR_BYTES).cast::<__m128i>()), needle);
+                _mm_cmpeq_epi8(_mm_loadu_si128(p.add(2 * VECTOR_BYTES).cast::<__m128i>()), needle);
             let d =
-                _mm_cmpeq_epi8(_mm_load_si128(p.add(3 * VECTOR_BYTES).cast::<__m128i>()), needle);
+                _mm_cmpeq_epi8(_mm_loadu_si128(p.add(3 * VECTOR_BYTES).cast::<__m128i>()), needle);
             if _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d))) != 0 {
                 // Byte `k` of the 64-byte block is bit `k` of the combined mask.
                 let mask = (_mm_movemask_epi8(a) as u32 as u64)
@@ -291,7 +291,7 @@ fn memrchr_sse2(x: u8, text: &[u8]) -> Option<usize> {
         while end >= VECTOR_BYTES {
             end -= VECTOR_BYTES;
             let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
-                _mm_load_si128(ptr.add(end).cast::<__m128i>()),
+                _mm_loadu_si128(ptr.add(end).cast::<__m128i>()),
                 needle,
             ));
             if mask != 0 {
