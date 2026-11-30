@@ -55,7 +55,7 @@ use crate::sys::random::hashmap_random_keys;
 /// is what makes calling the `#[target_feature(enable = "aes")]` functions
 /// below sound.
 #[derive(Clone, Copy)]
-pub(super) struct Secrets {
+pub(crate) struct Secrets {
     rk: [__m128i; 11],
     rkt: [__m128i; 11],
     t16: u128,
@@ -151,7 +151,7 @@ fn self_test() -> bool {
 }
 
 /// Length of the raw secret material: `K`, then `K_T`, then `T16`.
-pub(super) const RAW_LEN: usize = 48;
+pub(crate) const RAW_LEN: usize = 48;
 
 impl Secrets {
     /// `None` if AES is unavailable or fails the known-answer test.
@@ -171,13 +171,13 @@ impl Secrets {
 
     /// `low64(AES_K(x))`.
     #[inline(always)]
-    pub(super) fn prf_lo(&self, x: u128) -> u64 {
+    pub(crate) fn prf_lo(&self, x: u128) -> u64 {
         // SAFETY: a `Secrets` exists only if AES support was detected.
         unsafe { encrypt_lo(&self.rk, x as u64, (x >> 64) as u64) }
     }
 
     /// The per-map key `AES_{K_T}(ctr | tid << 64)`, as `(k0, k1)`.
-    pub(super) fn tweak(&self, tid: u64, ctr: u64) -> (u64, u64) {
+    pub(crate) fn tweak(&self, tid: u64, ctr: u64) -> (u64, u64) {
         // SAFETY: a `Secrets` exists only if AES support was detected.
         let t = unsafe { encrypt_full(&self.rkt, ctr as u128 | (tid as u128) << 64) };
         (t as u64, (t >> 64) as u64)
@@ -215,7 +215,7 @@ static SIPHASH_FOREVER: AtomicBool = AtomicBool::new(false);
 /// The published secrets, or `None` while none exist (no AES support, or no
 /// `RandomState` created yet).
 #[inline(always)]
-pub(super) fn secrets() -> Option<&'static Secrets> {
+pub(crate) fn secrets() -> Option<&'static Secrets> {
     let p = PUBLISHED.load(Ordering::Acquire);
     // SAFETY: a non-null pointer is only ever a pointer to a slot whose
     // `ready` flag was set (with `Release`, after the slot was fully written)
@@ -298,7 +298,7 @@ fn publish(s: Secrets) -> Result<&'static Secrets, &'static Secrets> {
 /// process. `None` means this process uses SipHash-1-3 for every map, and
 /// then it does for the rest of the process: the decision is made once.
 #[inline]
-pub(super) fn secrets_or_init() -> Option<&'static Secrets> {
+pub(crate) fn secrets_or_init() -> Option<&'static Secrets> {
     match secrets() {
         Some(s) => Some(s),
         None if SIPHASH_FOREVER.load(Ordering::Relaxed) => None,
@@ -331,19 +331,19 @@ fn init() -> Option<&'static Secrets> {
 /// any `RandomState` exists, either secrets are published or the process is
 /// on SipHash forever.
 #[inline]
-pub(super) fn mode_is_final() -> bool {
+pub(crate) fn mode_is_final() -> bool {
     secrets().is_some() || SIPHASH_FOREVER.load(Ordering::Relaxed)
 }
 
 /// Test hook: install known secrets before any `RandomState` exists.
 #[cfg(aes_prf_test_hooks)]
-pub(super) fn install_test_secrets(raw: &[u8; RAW_LEN]) -> bool {
+pub(crate) fn install_test_secrets(raw: &[u8; RAW_LEN]) -> bool {
     secrets().is_none() && Secrets::from_raw(raw).is_some_and(|s| publish(s).is_ok())
 }
 
 /// The state of a hasher in AES mode: at most 16 buffered bytes.
 #[derive(Clone, Copy)]
-pub(super) struct Short {
+pub(crate) struct Short {
     secrets: &'static Secrets,
     /// The map's 16-byte key `T`: the AES tweak here, the SipHash key after a
     /// spill.
@@ -356,14 +356,14 @@ pub(super) struct Short {
 
 impl Short {
     #[inline(always)]
-    pub(super) fn new(secrets: &'static Secrets, k0: u64, k1: u64) -> Short {
+    pub(crate) fn new(secrets: &'static Secrets, k0: u64, k1: u64) -> Short {
         Short { secrets, key: k0 as u128 | (k1 as u128) << 64, buf: 0, len: 0 }
     }
 
     /// Appends `n` bytes held little-endian in `v` (zero above byte `n`) if
     /// the total stays at most 16; returns `false`, changing nothing, if not.
     #[inline(always)]
-    pub(super) fn try_push(&mut self, v: u128, n: usize) -> bool {
+    pub(crate) fn try_push(&mut self, v: u128, n: usize) -> bool {
         if self.len + n > 16 {
             return false;
         }
@@ -376,18 +376,18 @@ impl Short {
 
     /// The map's key as SipHash keys `(k0, k1)`.
     #[inline(always)]
-    pub(super) fn sip_keys(&self) -> (u64, u64) {
+    pub(crate) fn sip_keys(&self) -> (u64, u64) {
         (self.key as u64, (self.key >> 64) as u64)
     }
 
     /// The bytes written so far.
     #[inline(always)]
-    pub(super) fn buffered(&self) -> ([u8; 16], usize) {
+    pub(crate) fn buffered(&self) -> ([u8; 16], usize) {
         (self.buf.to_le_bytes(), self.len)
     }
 
     #[inline(always)]
-    pub(super) fn finish(&self) -> u64 {
+    pub(crate) fn finish(&self) -> u64 {
         let x = if self.len == 16 {
             self.buf ^ self.secrets.t16
         } else {
