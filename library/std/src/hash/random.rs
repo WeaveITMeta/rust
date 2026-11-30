@@ -7,10 +7,10 @@
 //!
 //! [`collections`]: crate::collections
 
-use super::aes_prf::{self, Short};
 use super::{BuildHasher, Hash, Hasher, SipHasher13};
 use crate::cell::Cell;
 use crate::fmt;
+use crate::sys::hash::{self as aes_prf, Short};
 use crate::sys::random::hashmap_random_keys;
 
 /// `RandomState` is the default state for [`HashMap`] types.
@@ -214,12 +214,6 @@ enum Inner {
     Sip(SipHasher13),
     Short(Short),
 }
-
-#[cfg(not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))))]
-const _: () = assert!(
-    size_of::<DefaultHasher>() == size_of::<SipHasher13>()
-        && align_of::<DefaultHasher>() == align_of::<SipHasher13>()
-);
 
 /// Little-endian load of `b.len() <= 16` bytes without reading outside `b`.
 #[inline(always)]

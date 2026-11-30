@@ -14,6 +14,7 @@ pub mod env_consts;
 pub mod exit;
 pub mod fd;
 pub mod fs;
+pub mod hash;
 pub mod io;
 pub mod net;
 pub mod os_str;
