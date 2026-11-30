@@ -2,6 +2,10 @@ use std::env;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Build identifier embedded by `rt::WEAVE_STD_ID`.
+    println!("cargo:rerun-if-env-changed=WEAVE_STD_ID");
+    let weave_std_id = env::var("WEAVE_STD_ID").unwrap_or_else(|_| "unknown".to_owned());
+    println!("cargo:rustc-env=WEAVE_STD_ID={weave_std_id}");
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH was not set");
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS was not set");
     let target_vendor =
