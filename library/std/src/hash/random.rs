@@ -184,15 +184,29 @@ impl BuildHasher for RandomState {
             Some(s) => {
                 let mut h = AesFirst(Inner::Short(Short::new(s, self.k0, self.k1)));
                 x.hash(&mut h);
-                h.0.finish()
+                h.0.finish_short_first()
             }
-            None => {
-                let mut h = SipOnly(SipHasher13::new_with_keys(self.k0, self.k1));
-                x.hash(&mut h);
-                h.0.finish()
-            }
+            None => sip_hash_one(self.k0, self.k1, x),
         }
     }
+}
+
+/// The SipHash-1-3 arm of `RandomState::hash_one`. Where the AES path exists
+/// this arm only runs on CPUs without AES, so it is kept out of line there:
+/// inlined, it would make every `hash_one` too large to inline into the
+/// caller's map operations. Elsewhere it is the only arm and stays inlinable.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx"))),
+    inline(never)
+)]
+#[cfg_attr(
+    not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))),
+    inline
+)]
+fn sip_hash_one<T: Hash>(k0: u64, k1: u64, x: T) -> u64 {
+    let mut h = SipOnly(SipHasher13::new_with_keys(k0, k1));
+    x.hash(&mut h);
+    h.0.finish()
 }
 
 /// The default [`Hasher`] used by [`RandomState`].
@@ -240,6 +254,10 @@ impl Inner {
     /// Appends `bytes`, of which there are `n`. `v` computes them
     /// little-endian (zero above byte `n`); it is only called while the total
     /// stays at most 16 bytes.
+    ///
+    /// `DefaultHasher`'s path: the SipHash arm stays inlinable, since that is
+    /// where `DefaultHasher::new()` and every hasher on a CPU without AES
+    /// spend their time.
     #[inline(always)]
     fn push(&mut self, n: usize, bytes: &[u8], v: impl FnOnce() -> u128) {
         match self {
@@ -252,9 +270,39 @@ impl Inner {
         }
     }
 
+    /// The same as `push`, for `AesFirst` (the AES arm of
+    /// `RandomState::hash_one`): only the short-key append is inline, and
+    /// everything else (the switch to SipHash-1-3 and writes after it) is one
+    /// out-of-line call. That keeps each `write_*` a few instructions, so it
+    /// inlines into `hash_one` in the caller's crate whatever the caller's LTO
+    /// and codegen-unit settings, and for keys of at most 16 bytes the call
+    /// folds away once the state is known to be empty.
+    #[inline(always)]
+    fn push_short_first(&mut self, n: usize, bytes: &[u8], v: impl FnOnce() -> u128) {
+        if let Inner::Short(s) = self {
+            if n <= 16 && s.try_push(v(), n) {
+                return;
+            }
+        }
+        self.push_slow(bytes);
+    }
+
+    /// `push_short_first` once the message has more than 16 bytes, out of
+    /// line.
+    #[inline(never)]
+    fn push_slow(&mut self, bytes: &[u8]) {
+        match self {
+            Inner::Sip(h) => h.write(bytes),
+            Inner::Short(_) => self.spill(bytes),
+        }
+    }
+
     /// The message outgrew 16 bytes: switch to SipHash-1-3 keyed with the
-    /// map's key, replay the bytes so far, then append `bytes`.
-    #[inline]
+    /// map's key, replay the bytes so far, then append `bytes`. Once per
+    /// message at most, and never for keys of at most 16 bytes, so it is kept
+    /// out of the inlined write paths.
+    #[cold]
+    #[inline(never)]
     fn spill(&mut self, bytes: &[u8]) {
         let Inner::Short(s) = *self else { unreachable!() };
         let (k0, k1) = s.sip_keys();
@@ -274,41 +322,56 @@ impl Inner {
             Inner::Short(s) => s.finish(),
         }
     }
+
+    /// `finish` for `AesFirst`: the AES finish inline, SipHash-1-3's (only
+    /// reached after a spill) out of line.
+    #[inline(always)]
+    fn finish_short_first(&self) -> u64 {
+        match self {
+            Inner::Short(s) => s.finish(),
+            Inner::Sip(_) => self.finish_slow(),
+        }
+    }
+
+    #[inline(never)]
+    fn finish_slow(&self) -> u64 {
+        self.finish()
+    }
 }
 
 // Integer writes feed native-endian bytes. Those equal the little-endian
 // packing `Short` uses because the AES path only exists on x86-64.
 macro_rules! impl_hasher {
-    ($(#[$attr:meta])* $ty:ident) => {
+    ($(#[$attr:meta])* $ty:ident, $push:ident, $finish:ident) => {
         $(#[$attr])*
         impl Hasher for $ty {
             #[inline]
             fn write(&mut self, msg: &[u8]) {
-                self.0.push(msg.len(), msg, || load_le(msg))
+                self.0.$push(msg.len(), msg, || load_le(msg))
             }
             #[inline]
             fn write_u8(&mut self, i: u8) {
-                self.0.push(1, &i.to_ne_bytes(), || i as u128)
+                self.0.$push(1, &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_u16(&mut self, i: u16) {
-                self.0.push(2, &i.to_ne_bytes(), || i as u128)
+                self.0.$push(2, &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_u32(&mut self, i: u32) {
-                self.0.push(4, &i.to_ne_bytes(), || i as u128)
+                self.0.$push(4, &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_u64(&mut self, i: u64) {
-                self.0.push(8, &i.to_ne_bytes(), || i as u128)
+                self.0.$push(8, &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_u128(&mut self, i: u128) {
-                self.0.push(16, &i.to_ne_bytes(), || i)
+                self.0.$push(16, &i.to_ne_bytes(), || i)
             }
             #[inline]
             fn write_usize(&mut self, i: usize) {
-                self.0.push(size_of::<usize>(), &i.to_ne_bytes(), || i as u128)
+                self.0.$push(size_of::<usize>(), &i.to_ne_bytes(), || i as u128)
             }
             #[inline]
             fn write_length_prefix(&mut self, len: usize) {
@@ -322,7 +385,7 @@ macro_rules! impl_hasher {
             }
             #[inline]
             fn finish(&self) -> u64 {
-                self.0.finish()
+                self.0.$finish()
             }
         }
     };
@@ -330,12 +393,14 @@ macro_rules! impl_hasher {
 
 impl_hasher!(
     #[stable(feature = "hashmap_default_hasher", since = "1.13.0")]
-    DefaultHasher
+    DefaultHasher,
+    push,
+    finish
 );
 
 /// `Inner` under another type, for the AES arm of `RandomState::hash_one`.
 struct AesFirst(Inner);
-impl_hasher!(AesFirst);
+impl_hasher!(AesFirst, push_short_first, finish_short_first);
 
 /// Exactly the forwarding `DefaultHasher` did before the AES path existed,
 /// for the SipHash arm of `RandomState::hash_one`.
