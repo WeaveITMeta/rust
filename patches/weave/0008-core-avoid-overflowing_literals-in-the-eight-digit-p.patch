@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: McKale Olson <188405629+WeaveITMeta@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:44:34 -0700
+Subject: [PATCH] core: avoid overflowing_literals in the eight-digit parse
+ path
+
+The previous commit wrote `100_000_000 as $int_ty`. An untyped literal
+in a cast takes the target type, so for i8, u8, i16 and u16 this is an
+out-of-range literal. `overflowing_literals` is deny-by-default, and
+core does not compile when lints are not capped (found when building a
+Miri sysroot; build-std caps lints for std, so the earlier builds passed).
+The branch is never taken for those types; a typed `u32` constant keeps
+the cast without the lint.
+
+Verified: the Miri sysroot build of core, alloc and std (lints not
+capped) now succeeds; the integer-parse differential test passes again
+(43,574,112 parses, debug assertions on).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ library/core/src/num/mod.rs | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/library/core/src/num/mod.rs b/library/core/src/num/mod.rs
+index f723d677307..965e4db9252 100644
+--- a/library/core/src/num/mod.rs
++++ b/library/core/src/num/mod.rs
+@@ -1866,8 +1866,12 @@ macro_rules! run_no_check_loop {
+                                 while let Some((chunk, rest)) = digits.split_first_chunk::<8>() {
+                                     let x = eight_decimal_digits(*chunk);
+                                     let x = unwrap_or_PIE!(x, InvalidDigit);
+-                                    result =
+-                                        <$int_ty>::wrapping_mul(result, 100_000_000 as $int_ty);
++                                    // A typed literal: an untyped one would take
++                                    // `$int_ty` and trip `overflowing_literals`
++                                    // for the 8- and 16-bit types, where this
++                                    // branch is never taken.
++                                    const SCALE: u32 = 100_000_000;
++                                    result = <$int_ty>::wrapping_mul(result, SCALE as $int_ty);
+                                     result = result.$additive_op(x as $int_ty);
+                                     digits = rest;
+                                 }

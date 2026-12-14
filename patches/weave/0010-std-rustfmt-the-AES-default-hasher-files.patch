@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: McKale Olson <188405629+WeaveITMeta@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:51:44 -0700
+Subject: [PATCH] std: rustfmt the AES default hasher files
+
+Formatting only: wrap two debug_assert! calls and order the hash re-exports as rustfmt does. No functional change.
+---
+ library/std/src/hash/mod.rs    |  4 ++--
+ library/std/src/hash/random.rs | 10 ++++++++--
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/library/std/src/hash/mod.rs b/library/std/src/hash/mod.rs
+index a6dbdfe24bc..23830c2ee52 100644
+--- a/library/std/src/hash/mod.rs
++++ b/library/std/src/hash/mod.rs
+@@ -99,8 +99,8 @@
+ #[stable(feature = "rust1", since = "1.0.0")]
+ pub use core::hash::*;
+ 
+-#[stable(feature = "std_hash_exports", since = "1.76.0")]
+-pub use self::random::{DefaultHasher, RandomState};
+ #[cfg(aes_prf_test_hooks)]
+ #[unstable(feature = "aes_prf_test_hooks", issue = "none")]
+ pub use self::random::{__aes_prf_active, __aes_prf_install_test_secrets};
++#[stable(feature = "std_hash_exports", since = "1.76.0")]
++pub use self::random::{DefaultHasher, RandomState};
+diff --git a/library/std/src/hash/random.rs b/library/std/src/hash/random.rs
+index 12c9ef30586..74a7e16bd8e 100644
+--- a/library/std/src/hash/random.rs
++++ b/library/std/src/hash/random.rs
+@@ -154,7 +154,10 @@ impl BuildHasher for RandomState {
+     )]
+     #[inline]
+     fn build_hasher(&self) -> DefaultHasher {
+-        debug_assert!(aes_prf::mode_is_final(), "RandomState created before the hashing mode was final");
++        debug_assert!(
++            aes_prf::mode_is_final(),
++            "RandomState created before the hashing mode was final"
++        );
+         match aes_prf::secrets() {
+             Some(s) => DefaultHasher(Inner::Short(Short::new(s, self.k0, self.k1))),
+             None => DefaultHasher(Inner::Sip(SipHasher13::new_with_keys(self.k0, self.k1))),
+@@ -173,7 +176,10 @@ fn hash_one<T: Hash>(&self, x: T) -> u64 {
+         // Each arm hashes through a hasher type of its own, so `T::hash` is
+         // instantiated once per mode and the AES arm starts from a statically
+         // known empty state instead of a run-time mode tag.
+-        debug_assert!(aes_prf::mode_is_final(), "RandomState created before the hashing mode was final");
++        debug_assert!(
++            aes_prf::mode_is_final(),
++            "RandomState created before the hashing mode was final"
++        );
+         match aes_prf::secrets() {
+             Some(s) => {
+                 let mut h = AesFirst(Inner::Short(Short::new(s, self.k0, self.k1)));

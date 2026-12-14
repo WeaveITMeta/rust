@@ -1,0 +1,13 @@
+# patch	original_commit	committer_name	committer_email	committer_date_raw
+0001-Use-the-SIMD-prefilter-for-forward-str-searches.patch	d8b1b5226e620bb9e38fc88231ebded7b0348227	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061317 -0700
+0002-std-hash-short-keys-with-AES-128-in-the-default-hash.patch	697f6f47c7e9cc1ec33e1bba7a71f550db7be66e	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061334 -0700
+0003-std-fix-review-findings-in-the-AES-default-hasher.patch	569cc6f0ba5315406e3cb6c772c9b027d33da600	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061335 -0700
+0004-core-fmt-write-unpadded-decimal-integers-without-pad.patch	1eeb07404cdf5910c9ca0ecac73772cc4c5de131	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061335 -0700
+0005-core-SSE2-memchr-and-memrchr-on-x86_64.patch	67d7aaa671111ecfe761597e06b1be3f5bcc8707	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061335 -0700
+0006-core-parse-eight-decimal-digits-at-a-time-in-integer.patch	193aa903299ce47bd104791ad91630495676ff6d	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061335 -0700
+0007-alloc-make-Vec-retain-branch-free-for-small-elements.patch	3bb3104c53413af4de8b3f7c996c14d610dcd4b5	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061402 -0700
+0008-core-avoid-overflowing_literals-in-the-eight-digit-p.patch	92e7d79fde29b0d76559f7c1645091cbe206b834	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061403 -0700
+0009-core-use-unaligned-loads-in-the-SSE2-memchr-and-memr.patch	ce80cef102301d34ffdbef4dde15f37123ab7bba	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061403 -0700
+0010-std-rustfmt-the-AES-default-hasher-files.patch	42307d8a25d226b0d6d23ed5b5c6d7339dc76700	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061403 -0700
+0011-std-move-the-AES-hasher-s-platform-split-under-sys.patch	67235a13d46dd75840e4a74ac240da002034925a	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796061404 -0700
+0012-std-embed-a-build-marker-in-every-binary-that-links-.patch	35c9d0a86ea1cfb5ae6fb0bfdf43fe28a4f0a226	McKale Olson	188405629+WeaveITMeta@users.noreply.github.com	1796065481 -0700

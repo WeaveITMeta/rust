@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weave-toolchain <weave-toolchain@localhost>
+Date: Mon, 14 Dec 2026 13:39:31 -0700
+Subject: [PATCH 2/2] forge-tool: compile proc-macros with Forge on Windows x64
+ MSVC hosts
+
+---
+ crates/forge-tool/src/front.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/forge-tool/src/front.rs b/crates/forge-tool/src/front.rs
+index 82c54be2..ec423078 100644
+--- a/crates/forge-tool/src/front.rs
++++ b/crates/forge-tool/src/front.rs
+@@ -44,6 +44,8 @@ pub(crate) const PLUGIN: &str = "rustc_codegen_forge.dll";
+ const HOST_MACRO_HOST: bool = cfg!(any(
+     all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+     all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")),
++    // weave: proc-macro DLLs built by Forge load into rustc 1.100.0 on Windows x64 MSVC (checked with serde_derive).
++    all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"),
+ ));
+ 
+ /// The file cargo builds the plugin as, and `forge setup` installs, on a

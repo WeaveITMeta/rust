@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: McKale Olson <188405629+WeaveITMeta@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:14:23 -0700
+Subject: [PATCH] alloc: make `Vec::retain` branch-free for small elements
+ without drop glue
+
+`Vec::retain`/`retain_mut` branch on the predicate for every element after
+the first removal. When the predicate's result is not predictable (for
+example `x % 3 != 0` on random data) that branch mispredicts often and
+dominates the loop.
+
+For `Vec` (`SINGLE_REGION`) and element types with no drop glue and a size
+of 2..=size_of::<usize>() bytes, the second stage now copies every element
+into the hole at `write` and advances `write` by `keep as usize`. The copy
+happens after the predicate returns, so a panicking predicate leaves the
+guard state as before (the element is still unchecked at `read`), and
+`write < read` keeps the copy non-overlapping. Each element is still visited
+exactly once, in order. LLVM emits `seta`/`movzx` + `add` with no branch on
+the predicate result, also for a non-inlined `dyn FnMut` predicate.
+
+Larger elements and 1-byte elements keep the branchy loop: with a predicate
+that rejects everything, the unconditional store regressed clearly for 1, 16
+and 32 byte elements. `VecDeque` (two regions) is unchanged.
+
+Measured on x86-64 (target-cpu=x86-64-v3, shared and noisy machine):
+
+structbench `vec/retain` (4M random u64, `x % 3 != 0`), 4 runs each:
+    before 16.80 ms (16.15..17.35), after 5.79 ms (5.77..6.07), 0.34x;
+    same result checksum; other `vec/` tests unchanged within noise.
+
+Micro-benchmark, ns/element, median of 5 interleaved rounds, ratio new/old:
+    u64, 100k, 1/3 removed at random: 3.97 -> 0.57 (0.14x)
+    u64, 4M,   1/3 removed at random: 4.27 -> 1.47 (0.34x)
+    u32, 100k, 1/2 removed at random: 3.90 -> 0.55 (0.14x)
+    u16, 100k, 1/2 removed at random: 4.30 -> 0.46 (0.11x)
+    all kept / none kept / alternating / 1% removed for u16, u32, u64:
+    0.72x..1.30x, inside the 0.75x..1.86x spread that types with unchanged
+    machine code (u8, [u64; 4], 256-byte struct, String) showed in the same
+    rounds.
+
+Port to 1.100.0: `library/alloc/src/collections/retain.rs` (the shared
+Vec/VecDeque retain, upstream f72705cc9cf) does not exist in this release, so the
+same branch-free loop is placed by hand in `Vec::retain_mut` before its
+second-stage loop. Same condition (no drop glue, 2..=size_of::<usize>() bytes),
+same guard protocol.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ library/alloc/src/vec/mod.rs | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/library/alloc/src/vec/mod.rs b/library/alloc/src/vec/mod.rs
+index ddc65e17bae..6c09dd9e1f3 100644
+--- a/library/alloc/src/vec/mod.rs
++++ b/library/alloc/src/vec/mod.rs
+@@ -2513,6 +2513,40 @@ fn drop(&mut self) {
+         // SAFETY: previous `read` is always less than original_len.
+         unsafe { ptr::drop_in_place(&mut *g.v.as_mut_ptr().add(read)) };
+ 
++        // For small elements without drop glue the loop is branch-free on the
++        // result of `f`: every element is copied into the hole at `g.write`, and
++        // `g.write` advances only if the element is kept. A rejected element's
++        // bytes are later overwritten or end up past the new length. This avoids
++        // a mispredicted branch per element when the predicate's result is not
++        // predictable.
++        //
++        // The branch-free loop stores every element, so a predicate that rejects
++        // everything pays one store per element that the branchy loop skips.
++        // Measured on x86-64: that cost stays in the noise for 2 to 8 byte
++        // elements, but 16 and 32 byte elements (wider copies) and 1 byte
++        // elements (one byte store per element) regress clearly when nothing
++        // is kept.
++        if !mem::needs_drop::<T>()
++            && mem::size_of::<T>() >= 2
++            && mem::size_of::<T>() <= mem::size_of::<usize>()
++        {
++            while g.read < g.original_len {
++                // SAFETY: `g.read < original_len`.
++                let cur = unsafe { g.v.as_mut_ptr().add(g.read) };
++                // SAFETY: `cur` is initialized and exclusively accessible. If `f` panics,
++                // nothing has been copied yet and the guard sees `cur` as unchecked.
++                let keep = f(unsafe { &mut *cur });
++                // SAFETY: `g.write < g.read < original_len`, so the hole and `cur` are
++                // different slots and don't overlap. `cur` is copied even if it was
++                // rejected: `T` has no drop glue, so a rejected element needs no drop and
++                // its copy in the hole is dead bytes that the next copy overwrites or that
++                // lie past the final length. `cur` itself is not read again.
++                unsafe { ptr::copy_nonoverlapping(cur, g.v.as_mut_ptr().add(g.write), 1) };
++                g.write += keep as usize;
++                g.read += 1;
++            }
++        }
++
+         while g.read < g.original_len {
+             // SAFETY: `read` is always less than original_len.
+             let cur = unsafe { &mut *g.v.as_mut_ptr().add(g.read) };

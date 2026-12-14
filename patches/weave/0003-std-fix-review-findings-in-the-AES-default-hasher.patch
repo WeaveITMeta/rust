@@ -1,0 +1,675 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: McKale Olson <188405629+WeaveITMeta@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:08:49 -0700
+Subject: [PATCH] std: fix review findings in the AES default hasher
+
+* `RandomState::__from_raw_keys` (test hook) now settles the hashing
+  mode first, so a hook-made `RandomState` cannot hash with SipHash before
+  the secrets are published and with AES after. The invariant is written
+  down at `RandomState`, and `build_hasher`/`hash_one` debug-assert it.
+* Initialisation: eight slots instead of four, each with a `ready` flag so
+  any thread can publish any fully written slot; a thread that finds every
+  slot claimed spins, then yields, only until some owner finishes copying
+  its secrets. The remaining cases where that wait does not end are
+  documented at `publish`.
+* `NEXT` is only incremented while below the slot count, so it cannot
+  wrap; the per-thread map counter uses `wrapping_add`.
+* Comments now say what holds: `hashmap_random_keys` may take a lock of
+  its own (the Linux `/dev/urandom` fallback), per-map keys do not repeat
+  within a process but parent and child continue the same sequence after
+  `fork` (as with the old `k0 + 1` keys), and x32 is covered. The previous
+  commit message's "no lock in any path", "nothing to deadlock in a forked
+  child" and "never repeat" overclaimed in the same ways.
+* The short-key state moved into the AES module; on targets without the
+  AES path it is uninhabited, so `DefaultHasher` keeps `SipHasher13`'s
+  layout and branch-free writes there (checked by a const assertion).
+* A process found to have no AES (or a failed self-test) records that in a
+  flag checked inline, so later `RandomState::new` calls skip the cold
+  initialisation call.
+* The std build script warns when std is built with `aes_prf_test_hooks`
+  or `aes_prf_force_fallback`.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ library/std/build.rs                 |   8 +
+ library/std/src/hash/aes_prf.rs      | 219 +++++++++++++++++++++------
+ library/std/src/hash/aes_prf_none.rs |  36 ++++-
+ library/std/src/hash/mod.rs          |   6 +-
+ library/std/src/hash/random.rs       | 118 ++++++++-------
+ 5 files changed, 274 insertions(+), 113 deletions(-)
+
+diff --git a/library/std/build.rs b/library/std/build.rs
+index 98856b58d89..b41986b41f2 100644
+--- a/library/std/build.rs
++++ b/library/std/build.rs
+@@ -16,6 +16,14 @@ fn main() {
+     // Needed for `#![doc(auto_cfg(hide(no_global_oom_handling)))]` attribute.
+     println!("cargo::rustc-check-cfg=cfg(no_global_oom_handling)");
+ 
++    // Test-only configurations of the default hasher: such a std can install
++    // and read back hash keys, so it must never be shipped.
++    for cfg in ["aes_prf_test_hooks", "aes_prf_force_fallback"] {
++        if env::var_os(format!("CARGO_CFG_{}", cfg.to_uppercase())).is_some() {
++            println!("cargo:warning=std built with `--cfg {cfg}`: test-only, do not ship");
++        }
++    }
++
+     println!("cargo:rustc-check-cfg=cfg(restricted_std)");
+     if target_os == "linux"
+         || target_os == "android"
+diff --git a/library/std/src/hash/aes_prf.rs b/library/std/src/hash/aes_prf.rs
+index 2c816b51b27..216deff22da 100644
+--- a/library/std/src/hash/aes_prf.rs
++++ b/library/std/src/hash/aes_prf.rs
+@@ -9,7 +9,8 @@
+ //! domain tweak `T16`. Each `RandomState` holds a 16-byte per-map key
+ //! `T = AES_{K_T}(ctr || tid)`, where `ctr` is a per-thread counter and `tid`
+ //! the `ThreadId` (both little-endian `u64`), so no two maps in a process get
+-//! the same `T`. With `X` read as a little-endian 128-bit block and `low64`
++//! the same `T`. (After `fork`, parent and child continue the same sequence,
++//! as they did with the old `k0 + 1` keys.) With `X` read as a little-endian 128-bit block and `low64`
+ //! the first eight output bytes as a little-endian `u64`:
+ //!
+ //! * `len(M) <= 15`: `X = M || 0* || len(M)` (zero-padded to 15 bytes, the
+@@ -29,14 +30,18 @@
+ //! # Initialisation
+ //!
+ //! The secrets are created lazily by the first `RandomState::new` in the
+-//! process and published lock-free: each initialising thread builds a
+-//! complete `Secrets` in a slot of its own and then races to publish a
+-//! pointer to it with one compare-exchange. No thread waits for another
+-//! (unless more than `SLOTS.len()` threads initialise at the same moment), so
+-//! there is no lock in any path, nothing to deadlock in a forked child, and a
+-//! re-entrant call from inside the OS RNG would simply initialise again. The
+-//! hash path itself never allocates, never touches TLS and never blocks: it
+-//! is one `Acquire` load of the published pointer.
++//! process (every `RandomState` is created after this decision is final, see
++//! `RandomState`) and published without a lock of their own: each
++//! initialising thread builds a complete `Secrets` in a slot of its own and
++//! then races to publish a pointer to it with one compare-exchange. A thread
++//! only waits for another when all `SLOTS.len()` slots are claimed and none is
++//! written yet (see `publish` for when that wait can fail to end). The
++//! initialisation calls `hashmap_random_keys`, which on some platforms takes
++//! a lock of its own (on Linux, a `OnceLock`-guarded `/dev/urandom` fallback
++//! when `getrandom` is unavailable). A re-entrant call from inside the OS RNG
++//! would initialise again in another slot. The hash path itself never
++//! allocates, never touches TLS and never blocks: it is one `Acquire` load of
++//! the published pointer.
+ #![cfg_attr(target_feature = "aes", allow(unused_unsafe))]
+ 
+ use crate::arch::x86_64::*;
+@@ -164,11 +169,6 @@ impl Secrets {
+         }
+     }
+ 
+-    #[inline(always)]
+-    pub(super) fn t16(&self) -> u128 {
+-        self.t16
+-    }
+-
+     /// `low64(AES_K(x))`.
+     #[inline(always)]
+     pub(super) fn prf_lo(&self, x: u128) -> u64 {
+@@ -184,74 +184,132 @@ pub(super) fn tweak(&self, tid: u64, ctr: u64) -> (u64, u64) {
+     }
+ }
+ 
+-struct Slot(UnsafeCell<MaybeUninit<Secrets>>);
++/// A slot for one initialiser's secrets. `ready` is set (with `Release`)
++/// once `secrets` is fully written, so that any thread, not only the owner,
++/// may publish it.
++struct Slot {
++    secrets: UnsafeCell<MaybeUninit<Secrets>>,
++    ready: AtomicBool,
++}
+ 
+-// SAFETY: each slot is written by exactly one thread, the one that claimed its
+-// index from `NEXT`, before a pointer to it is published; after publication
+-// it is only read, and it is never written again.
++// SAFETY: `secrets` is written by exactly one thread, the one that claimed the
++// slot's index from `NEXT`, and only before `ready` is set. Every other access
++// is a read that happens after an `Acquire` load observed `ready` (or a
++// published pointer, which is only ever a pointer to a ready slot), and the
++// slot is never written again.
+ unsafe impl Sync for Slot {}
+ 
+-const EMPTY: Slot = Slot(UnsafeCell::new(MaybeUninit::uninit()));
+-static SLOTS: [Slot; 4] = [EMPTY, EMPTY, EMPTY, EMPTY];
++const EMPTY: Slot =
++    Slot { secrets: UnsafeCell::new(MaybeUninit::uninit()), ready: AtomicBool::new(false) };
++/// More slots than initialisers that plausibly race: a thread only ever waits
++/// when all of them have been claimed and none has finished writing.
++static SLOTS: [Slot; 8] = [EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, EMPTY];
+ static NEXT: AtomicUsize = AtomicUsize::new(0);
+ static PUBLISHED: AtomicPtr<Secrets> = AtomicPtr::new(crate::ptr::null_mut());
+-/// Set if the known-answer test ever failed, so that later `RandomState`s do
+-/// not repeat the attempt. The decision is the same every time: the test is
+-/// deterministic.
+-static DISABLED: AtomicBool = AtomicBool::new(false);
++/// Set once this process is known to hash with SipHash-1-3 forever: no AES
++/// support, or a failed known-answer test (which is deterministic). Checked
++/// inline in `secrets_or_init`, so such processes do not call `init` for every
++/// new map.
++static SIPHASH_FOREVER: AtomicBool = AtomicBool::new(false);
+ 
+ /// The published secrets, or `None` while none exist (no AES support, or no
+ /// `RandomState` created yet).
+ #[inline(always)]
+ pub(super) fn secrets() -> Option<&'static Secrets> {
+     let p = PUBLISHED.load(Ordering::Acquire);
+-    // SAFETY: a non-null pointer was published with `Release` ordering after
+-    // the slot it points to was fully written, and that slot is never written
+-    // again, so it is valid for reads for the rest of the process.
++    // SAFETY: a non-null pointer is only ever a pointer to a slot whose
++    // `ready` flag was set (with `Release`, after the slot was fully written)
++    // before the pointer was published with `Release`; the slot is never
++    // written again, so it is valid for reads for the rest of the process.
+     if p.is_null() { None } else { Some(unsafe { &*p }) }
+ }
+ 
++/// Publishes the first ready slot found, if nothing is published yet.
++fn publish_any_ready() -> Option<&'static Secrets> {
++    for slot in &SLOTS {
++        if slot.ready.load(Ordering::Acquire) {
++            let p = slot.secrets.get().cast::<Secrets>();
++            return match PUBLISHED.compare_exchange(
++                crate::ptr::null_mut(),
++                p,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                // SAFETY: `ready` was observed with `Acquire`, so the slot is
++                // fully written, and it is never written again.
++                Ok(_) => Some(unsafe { &*p }),
++                // SAFETY: see `secrets`.
++                Err(w) => Some(unsafe { &*w }),
++            };
++        }
++    }
++    None
++}
++
+ /// Publishes `s` unless another thread published first. `Ok` if `s` itself
+ /// was published, `Err` with the winner otherwise.
++///
++/// Lock-free in the common case: a thread that finds a free slot never waits
++/// for another thread. A thread that finds all `SLOTS.len()` slots claimed
++/// publishes any slot that is ready (any thread may complete another's
++/// publication), and only if none is ready yet does it wait, spinning and then
++/// yielding, for one of the slot owners to finish copying its secrets into its
++/// slot. That wait never ends if every slot owner stops inside that copy: all
++/// of them suspended or killed there, a `fork` taken while all eight copies
++/// were in flight (the child then has no such threads), or a signal handler
++/// that calls `RandomState::new` on a slot owner's thread while all other
++/// slots are also claimed. Each needs eight threads initialising at the same
++/// moment.
+ fn publish(s: Secrets) -> Result<&'static Secrets, &'static Secrets> {
+-    let i = NEXT.fetch_add(1, Ordering::Relaxed);
++    // Check before claiming, so `NEXT` cannot wrap however often this runs:
++    // it only grows while it is below `SLOTS.len()`, by at most the number of
++    // threads that are inside this function at once.
++    let i = NEXT.load(Ordering::Relaxed);
++    let i = if i < SLOTS.len() { NEXT.fetch_add(1, Ordering::Relaxed) } else { i };
+     let Some(slot) = SLOTS.get(i) else {
+-        // More concurrent initialisers than slots: one of the slot owners is
+-        // about to publish, which needs no further help from anyone.
++        let mut spins = 0u32;
+         loop {
+-            if let Some(w) = secrets() {
++            if let Some(w) = secrets().or_else(publish_any_ready) {
+                 return Err(w);
+             }
+-            crate::hint::spin_loop();
++            if spins < 64 {
++                spins += 1;
++                crate::hint::spin_loop();
++            } else {
++                crate::thread::yield_now();
++            }
+         }
+     };
+-    let slot = slot.0.get();
+-    // SAFETY: `fetch_add` handed index `i` to this call only, and nothing
+-    // reads the slot before the pointer to it is published below.
+-    unsafe { (*slot).write(s) };
+-    match PUBLISHED.compare_exchange(
+-        crate::ptr::null_mut(),
+-        slot.cast(),
+-        Ordering::AcqRel,
+-        Ordering::Acquire,
+-    ) {
++    let p = slot.secrets.get().cast::<Secrets>();
++    // SAFETY: `fetch_add` handed index `i` to this call only, and no thread
++    // reads the slot before `ready` is set below.
++    unsafe { p.write(s) };
++    slot.ready.store(true, Ordering::Release);
++    match PUBLISHED.compare_exchange(crate::ptr::null_mut(), p, Ordering::AcqRel, Ordering::Acquire)
++    {
+         // SAFETY: the slot was fully written above and is never written again.
+-        Ok(_) => Ok(unsafe { &*slot.cast::<Secrets>() }),
++        Ok(_) => Ok(unsafe { &*p }),
+         // SAFETY: see `secrets`.
+-        Err(p) => Err(unsafe { &*p }),
++        Err(w) => Err(unsafe { &*w }),
+     }
+ }
+ 
+ /// Returns the secrets, creating them if this is the first call in the
+-/// process. `None` means this process uses SipHash-1-3 for every map.
++/// process. `None` means this process uses SipHash-1-3 for every map, and
++/// then it does for the rest of the process: the decision is made once.
+ #[inline]
+ pub(super) fn secrets_or_init() -> Option<&'static Secrets> {
+-    secrets().or_else(init)
++    match secrets() {
++        Some(s) => Some(s),
++        None if SIPHASH_FOREVER.load(Ordering::Relaxed) => None,
++        None => init(),
++    }
+ }
+ 
+ #[cold]
+ fn init() -> Option<&'static Secrets> {
+-    if !aes_available() || DISABLED.load(Ordering::Relaxed) {
++    if !aes_available() {
++        SIPHASH_FOREVER.store(true, Ordering::Relaxed);
+         return None;
+     }
+     let mut raw = [0u8; RAW_LEN];
+@@ -263,14 +321,79 @@ fn init() -> Option<&'static Secrets> {
+     match Secrets::from_raw(&raw) {
+         Some(s) => Some(publish(s).unwrap_or_else(|w| w)),
+         None => {
+-            DISABLED.store(true, Ordering::Relaxed);
++            SIPHASH_FOREVER.store(true, Ordering::Relaxed);
+             None
+         }
+     }
+ }
+ 
++/// Debug check of the invariant that makes a hasher's mode consistent: once
++/// any `RandomState` exists, either secrets are published or the process is
++/// on SipHash forever.
++#[inline]
++pub(super) fn mode_is_final() -> bool {
++    secrets().is_some() || SIPHASH_FOREVER.load(Ordering::Relaxed)
++}
++
+ /// Test hook: install known secrets before any `RandomState` exists.
+ #[cfg(aes_prf_test_hooks)]
+ pub(super) fn install_test_secrets(raw: &[u8; RAW_LEN]) -> bool {
+     secrets().is_none() && Secrets::from_raw(raw).is_some_and(|s| publish(s).is_ok())
+ }
++
++/// The state of a hasher in AES mode: at most 16 buffered bytes.
++#[derive(Clone, Copy)]
++pub(super) struct Short {
++    secrets: &'static Secrets,
++    /// The map's 16-byte key `T`: the AES tweak here, the SipHash key after a
++    /// spill.
++    key: u128,
++    /// The bytes written so far, little-endian packed; bytes `len..` are 0.
++    buf: u128,
++    /// `0..=16`.
++    len: usize,
++}
++
++impl Short {
++    #[inline(always)]
++    pub(super) fn new(secrets: &'static Secrets, k0: u64, k1: u64) -> Short {
++        Short { secrets, key: k0 as u128 | (k1 as u128) << 64, buf: 0, len: 0 }
++    }
++
++    /// Appends `n` bytes held little-endian in `v` (zero above byte `n`) if
++    /// the total stays at most 16; returns `false`, changing nothing, if not.
++    #[inline(always)]
++    pub(super) fn try_push(&mut self, v: u128, n: usize) -> bool {
++        if self.len + n > 16 {
++            return false;
++        }
++        // A shift of 128 needs `len == 16`, hence `n == 0` and `v == 0`: the
++        // wrapping shift then leaves `buf` alone.
++        self.buf |= v.wrapping_shl(8 * self.len as u32);
++        self.len += n;
++        true
++    }
++
++    /// The map's key as SipHash keys `(k0, k1)`.
++    #[inline(always)]
++    pub(super) fn sip_keys(&self) -> (u64, u64) {
++        (self.key as u64, (self.key >> 64) as u64)
++    }
++
++    /// The bytes written so far.
++    #[inline(always)]
++    pub(super) fn buffered(&self) -> ([u8; 16], usize) {
++        (self.buf.to_le_bytes(), self.len)
++    }
++
++    #[inline(always)]
++    pub(super) fn finish(&self) -> u64 {
++        let x = if self.len == 16 {
++            self.buf ^ self.secrets.t16
++        } else {
++            // `len <= 15`: byte 15 is free and carries the length.
++            self.buf | (self.len as u128) << 120
++        };
++        self.secrets.prf_lo(x ^ self.key)
++    }
++}
+diff --git a/library/std/src/hash/aes_prf_none.rs b/library/std/src/hash/aes_prf_none.rs
+index 3d5736c7910..d0bd69d8db6 100644
+--- a/library/std/src/hash/aes_prf_none.rs
++++ b/library/std/src/hash/aes_prf_none.rs
+@@ -1,16 +1,39 @@
+ //! Targets without the AES path: every `RandomState` uses SipHash-1-3.
++//!
++//! `Secrets` and `Short` are uninhabited, so `DefaultHasher` keeps exactly the
++//! layout of `SipHasher13` (the `Short` variant is absent) and its methods
++//! have no mode check.
+ 
+-/// Uninhabited: no secrets ever exist on these targets.
+ pub(super) enum Secrets {}
+ 
+ impl Secrets {
+-    pub(super) fn t16(&self) -> u128 {
++    pub(super) fn tweak(&self, _: u64, _: u64) -> (u64, u64) {
+         match *self {}
+     }
+-    pub(super) fn prf_lo(&self, _: u128) -> u64 {
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum Short {}
++
++impl Short {
++    #[inline(always)]
++    pub(super) fn new(secrets: &'static Secrets, _: u64, _: u64) -> Short {
++        match *secrets {}
++    }
++    #[inline(always)]
++    pub(super) fn try_push(&mut self, _: u128, _: usize) -> bool {
+         match *self {}
+     }
+-    pub(super) fn tweak(&self, _: u64, _: u64) -> (u64, u64) {
++    #[inline(always)]
++    pub(super) fn sip_keys(&self) -> (u64, u64) {
++        match *self {}
++    }
++    #[inline(always)]
++    pub(super) fn buffered(&self) -> ([u8; 16], usize) {
++        match *self {}
++    }
++    #[inline(always)]
++    pub(super) fn finish(&self) -> u64 {
+         match *self {}
+     }
+ }
+@@ -28,6 +51,11 @@ pub(super) fn secrets_or_init() -> Option<&'static Secrets> {
+     None
+ }
+ 
++#[inline(always)]
++pub(super) fn mode_is_final() -> bool {
++    true
++}
++
+ #[cfg(aes_prf_test_hooks)]
+ pub(super) fn install_test_secrets(_: &[u8; RAW_LEN]) -> bool {
+     false
+diff --git a/library/std/src/hash/mod.rs b/library/std/src/hash/mod.rs
+index c6b4556db48..a6dbdfe24bc 100644
+--- a/library/std/src/hash/mod.rs
++++ b/library/std/src/hash/mod.rs
+@@ -82,9 +82,9 @@
+ //! ```
+ #![stable(feature = "rust1", since = "1.0.0")]
+ 
+-// The AES path needs AES-NI (detected at run time), a little-endian 64-bit
+-// target, CPUID (not available inside SGX enclaves) and a real entropy source
+-// (l4re derives its keys from addresses).
++// The AES path needs x86-64 (x32 included) with AES-NI detected at run time,
++// CPUID (not available inside SGX enclaves) and a real entropy source (l4re
++// derives its keys from addresses).
+ #[cfg_attr(
+     all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx"))),
+     path = "aes_prf.rs"
+diff --git a/library/std/src/hash/random.rs b/library/std/src/hash/random.rs
+index 63663245e60..12c9ef30586 100644
+--- a/library/std/src/hash/random.rs
++++ b/library/std/src/hash/random.rs
+@@ -7,7 +7,7 @@
+ //!
+ //! [`collections`]: crate::collections
+ 
+-use super::aes_prf::{self, Secrets};
++use super::aes_prf::{self, Short};
+ use super::{BuildHasher, Hash, Hasher, SipHasher13};
+ use crate::cell::Cell;
+ use crate::fmt;
+@@ -37,6 +37,12 @@
+ /// let mut map = HashMap::with_hasher(s);
+ /// map.insert(1, 2);
+ /// ```
++// Invariant: every `RandomState` is created after this process's hashing
++// mode is final (secrets published, or SipHash-1-3 forever), because every
++// constructor goes through `aes_prf::secrets_or_init` first. `build_hasher`
++// and `hash_one` re-read the published pointer each time; by the invariant
++// they always see the same answer for a given process, so one `RandomState`
++// never hashes in two modes.
+ #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
+ #[derive(Clone)]
+ pub struct RandomState {
+@@ -61,13 +67,15 @@ impl RandomState {
+     #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
+     pub fn new() -> RandomState {
+         if let Some(s) = aes_prf::secrets_or_init() {
+-            // A fresh, unpredictable per-map key that never repeats within the
+-            // process: AES under a key of its own over (per-thread counter,
+-            // thread id). Unlike `k0 + 1` below, consecutive maps are unrelated.
++            // A fresh, unpredictable per-map key that does not repeat within
++            // the process: AES under a key of its own over (per-thread
++            // counter, thread id). Unlike `k0 + 1` below, consecutive maps are
++            // unrelated. (After `fork`, parent and child continue the same
++            // sequence, exactly as they did with `k0 + 1`.)
+             thread_local!(static COUNTER: Cell<u64> = const { Cell::new(0) });
+             let ctr = COUNTER.with(|c| {
+                 let v = c.get();
+-                c.set(v + 1);
++                c.set(v.wrapping_add(1));
+                 v
+             });
+             let (k0, k1) = s.tweak(crate::thread::current_id().as_u64().get(), ctr);
+@@ -103,6 +111,8 @@ impl RandomState {
+     #[doc(hidden)]
+     #[unstable(feature = "aes_prf_test_hooks", issue = "none")]
+     pub fn __from_raw_keys(k0: u64, k1: u64) -> RandomState {
++        // Keep the invariant on `RandomState`: settle the mode first.
++        let _ = aes_prf::secrets_or_init();
+         RandomState { k0, k1 }
+     }
+ 
+@@ -136,23 +146,37 @@ pub fn __aes_prf_active() -> bool {
+ #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
+ impl BuildHasher for RandomState {
+     type Hasher = DefaultHasher;
++    // On targets without the AES path `Short` is uninhabited and the `Some`
++    // arms below are unreachable.
++    #[cfg_attr(
++        not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))),
++        allow(unreachable_code)
++    )]
+     #[inline]
+     fn build_hasher(&self) -> DefaultHasher {
++        debug_assert!(aes_prf::mode_is_final(), "RandomState created before the hashing mode was final");
+         match aes_prf::secrets() {
+-            Some(s) => DefaultHasher(Inner::short(s, self.k0, self.k1)),
++            Some(s) => DefaultHasher(Inner::Short(Short::new(s, self.k0, self.k1))),
+             None => DefaultHasher(Inner::Sip(SipHasher13::new_with_keys(self.k0, self.k1))),
+         }
+     }
+ 
++    // On targets without the AES path `Short` is uninhabited and the `Some`
++    // arms below are unreachable.
++    #[cfg_attr(
++        not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))),
++        allow(unreachable_code)
++    )]
+     #[inline]
+     fn hash_one<T: Hash>(&self, x: T) -> u64 {
+         // Same result as the provided method (build_hasher, hash, finish).
+         // Each arm hashes through a hasher type of its own, so `T::hash` is
+         // instantiated once per mode and the AES arm starts from a statically
+         // known empty state instead of a run-time mode tag.
++        debug_assert!(aes_prf::mode_is_final(), "RandomState created before the hashing mode was final");
+         match aes_prf::secrets() {
+             Some(s) => {
+-                let mut h = AesFirst(Inner::short(s, self.k0, self.k1));
++                let mut h = AesFirst(Inner::Short(Short::new(s, self.k0, self.k1)));
+                 x.hash(&mut h);
+                 h.0.finish()
+             }
+@@ -173,28 +197,23 @@ fn hash_one<T: Hash>(&self, x: T) -> u64 {
+ #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
+ pub struct DefaultHasher(Inner);
+ 
+-/// The hashing mode. `DefaultHasher::new()`, and every hasher on a target or
+-/// CPU without the AES path, is `Sip`. A hasher from an AES-mode
+-/// `RandomState` starts as `Short` and becomes `Sip` (keyed with the map's
+-/// key, after replaying the bytes so far) once more than 16 bytes have been
+-/// written.
++/// The hashing mode. `DefaultHasher::new()`, and every hasher on a CPU
++/// without AES, is `Sip`. A hasher from an AES-mode `RandomState` starts as
++/// `Short` and becomes `Sip` (keyed with the map's key, after replaying the
++/// bytes so far) once more than 16 bytes have been written. On targets
++/// without the AES path `Short` is uninhabited, so the variant is absent:
++/// `DefaultHasher` has `SipHasher13`'s layout and no mode check.
+ #[derive(Clone)]
+ enum Inner {
+     Sip(SipHasher13),
+     Short(Short),
+ }
+ 
+-#[derive(Clone, Copy)]
+-struct Short {
+-    secrets: &'static Secrets,
+-    /// The map's 16-byte key `T`: the AES tweak here, the SipHash key after a
+-    /// spill.
+-    key: u128,
+-    /// The bytes written so far, little-endian packed; bytes `len..` are 0.
+-    buf: u128,
+-    /// `0..=16`.
+-    len: usize,
+-}
++#[cfg(not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))))]
++const _: () = assert!(
++    size_of::<DefaultHasher>() == size_of::<SipHasher13>()
++        && align_of::<DefaultHasher>() == align_of::<SipHasher13>()
++);
+ 
+ /// Little-endian load of `b.len() <= 16` bytes without reading outside `b`.
+ #[inline(always)]
+@@ -218,25 +237,15 @@ fn load_le(b: &[u8]) -> u128 {
+ }
+ 
+ impl Inner {
++    /// Appends `bytes`, of which there are `n`. `v` computes them
++    /// little-endian (zero above byte `n`); it is only called while the total
++    /// stays at most 16 bytes.
+     #[inline(always)]
+-    fn short(secrets: &'static Secrets, k0: u64, k1: u64) -> Inner {
+-        Inner::Short(Short { secrets, key: k0 as u128 | (k1 as u128) << 64, buf: 0, len: 0 })
+-    }
+-
+-    /// Appends `bytes`, of which there are `n`. `v` holds them little-endian
+-    /// (zero above byte `n`) and is only used while the total stays at most
+-    /// 16 bytes.
+-    #[inline(always)]
+-    fn push(&mut self, v: u128, n: usize, bytes: &[u8]) {
++    fn push(&mut self, n: usize, bytes: &[u8], v: impl FnOnce() -> u128) {
+         match self {
+             Inner::Sip(h) => h.write(bytes),
+             Inner::Short(s) => {
+-                if s.len + n <= 16 {
+-                    // A shift of 128 needs `s.len == 16`, hence `n == 0` and
+-                    // `v == 0`: the wrapping shift then leaves `buf` alone.
+-                    s.buf |= v.wrapping_shl(8 * s.len as u32);
+-                    s.len += n;
+-                } else {
++                if n > 16 || !s.try_push(v(), n) {
+                     self.spill(bytes);
+                 }
+             }
+@@ -248,10 +257,12 @@ fn push(&mut self, v: u128, n: usize, bytes: &[u8]) {
+     #[inline]
+     fn spill(&mut self, bytes: &[u8]) {
+         let Inner::Short(s) = *self else { unreachable!() };
+-        *self = Inner::Sip(SipHasher13::new_with_keys(s.key as u64, (s.key >> 64) as u64));
++        let (k0, k1) = s.sip_keys();
++        let (buf, len) = s.buffered();
++        *self = Inner::Sip(SipHasher13::new_with_keys(k0, k1));
+         let Inner::Sip(h) = self else { unreachable!() };
+-        if s.len > 0 {
+-            h.write(&s.buf.to_le_bytes()[..s.len]);
++        if len > 0 {
++            h.write(&buf[..len]);
+         }
+         h.write(bytes);
+     }
+@@ -260,15 +271,7 @@ fn spill(&mut self, bytes: &[u8]) {
+     fn finish(&self) -> u64 {
+         match self {
+             Inner::Sip(h) => h.finish(),
+-            Inner::Short(s) => {
+-                let x = if s.len == 16 {
+-                    s.buf ^ s.secrets.t16()
+-                } else {
+-                    // `len <= 15`: byte 15 is free and carries the length.
+-                    s.buf | (s.len as u128) << 120
+-                };
+-                s.secrets.prf_lo(x ^ s.key)
+-            }
++            Inner::Short(s) => s.finish(),
+         }
+     }
+ }
+@@ -281,32 +284,31 @@ macro_rules! impl_hasher {
+         impl Hasher for $ty {
+             #[inline]
+             fn write(&mut self, msg: &[u8]) {
+-                let v = if msg.len() <= 16 { load_le(msg) } else { 0 };
+-                self.0.push(v, msg.len(), msg)
++                self.0.push(msg.len(), msg, || load_le(msg))
+             }
+             #[inline]
+             fn write_u8(&mut self, i: u8) {
+-                self.0.push(i as u128, 1, &i.to_ne_bytes())
++                self.0.push(1, &i.to_ne_bytes(), || i as u128)
+             }
+             #[inline]
+             fn write_u16(&mut self, i: u16) {
+-                self.0.push(i as u128, 2, &i.to_ne_bytes())
++                self.0.push(2, &i.to_ne_bytes(), || i as u128)
+             }
+             #[inline]
+             fn write_u32(&mut self, i: u32) {
+-                self.0.push(i as u128, 4, &i.to_ne_bytes())
++                self.0.push(4, &i.to_ne_bytes(), || i as u128)
+             }
+             #[inline]
+             fn write_u64(&mut self, i: u64) {
+-                self.0.push(i as u128, 8, &i.to_ne_bytes())
++                self.0.push(8, &i.to_ne_bytes(), || i as u128)
+             }
+             #[inline]
+             fn write_u128(&mut self, i: u128) {
+-                self.0.push(i, 16, &i.to_ne_bytes())
++                self.0.push(16, &i.to_ne_bytes(), || i)
+             }
+             #[inline]
+             fn write_usize(&mut self, i: usize) {
+-                self.0.push(i as u128, size_of::<usize>(), &i.to_ne_bytes())
++                self.0.push(size_of::<usize>(), &i.to_ne_bytes(), || i as u128)
+             }
+             #[inline]
+             fn write_length_prefix(&mut self, len: usize) {

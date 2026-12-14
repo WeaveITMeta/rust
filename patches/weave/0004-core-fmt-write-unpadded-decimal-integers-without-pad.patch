@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: McKale Olson <188405629+WeaveITMeta@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 09:54:45 -0700
+Subject: [PATCH] core::fmt: write unpadded decimal integers without
+ `pad_integral`
+
+When a decimal integer is formatted with no width and no `+` flag (the
+`{}`, `{:?}`, `to_string()`-via-Display and `format!("{n}")` case),
+`pad_integral` reduces to "optional `-`, then the digits". It still
+paid for an out-of-line call, the sign/prefix bookkeeping, and an
+`#[inline(never)]` `write_prefix` call that writes nothing, plus a
+separate `write_char('-')` for negative values.
+
+Add `Formatter::integral_unpadded` and let the decimal `Display` impls
+for all integer types (including `i128`/`u128`) write the digits with a
+single `write_str` in that case. Signed types reserve one extra buffer
+byte so the minus sign is placed in front of the digits. Everything
+else (width, fill, alignment, `0`, `+`, radix and exponent formatting,
+the `optimize_for_size` paths) still goes through `pad_integral`
+unchanged. Output bytes are identical; the only difference a writer can
+observe is that a negative number now arrives in one `write_str`
+instead of `write_char` + `write_str`, and `{:#}` no longer issues an
+empty `write_str("")` prefix.
+
+Measurements (i9-10980XE, x86-64-v3, fat LTO, loaded shared machine;
+ns per number, median of interleaved runs, control = unmodified base):
+
+  write!(s, "{}", n)        control   branch
+    u8  1 digit              28.2      17.7
+    u32 9 digits             34.1      28.3
+    u64 9 digits             37.6      30.8
+    i64 -9 digits            43.5      27.4
+    u128 39 digits           77.5      68.8
+  format!("{n}") i64 -9      344.9     147.4  (one allocation instead of two)
+  {:>12} / {:+08} u64        no change beyond noise
+  to_string(), {:x}          unchanged code, within noise
+
+  structbench string/int_to_string (1M x write! + push, ms)
+    median 57.4 -> 47.8, min 53.3 -> 42.9; output checksum identical
+
+`fn main() { println!("{}", 1u64) }`: .text -96 B, .data -12 B, file
+size unchanged (109568 B).
+
+A differential test over all integer types, NonZero, boundaries and
+padding/radix/exponent specs (2,092,237 checks) passes on the branch
+and on the base library, and fails for each of six deliberate
+mutations of this change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ library/core/src/fmt/mod.rs | 11 +++++++
+ library/core/src/fmt/num.rs | 61 ++++++++++++++++++++++++++++++-------
+ 2 files changed, 61 insertions(+), 11 deletions(-)
+
+diff --git a/library/core/src/fmt/mod.rs b/library/core/src/fmt/mod.rs
+index 55296a62e94..905fa3acbb0 100644
+--- a/library/core/src/fmt/mod.rs
++++ b/library/core/src/fmt/mod.rs
+@@ -1824,6 +1824,8 @@ fn wrap_buf<'b, 'c, F>(&'b mut self, wrap: F) -> Formatter<'c>
+     /// ```
+     #[stable(feature = "rust1", since = "1.0.0")]
+     pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
++        // NOTE: The decimal `Display` impls in `num.rs` skip this function when
++        // `integral_unpadded` holds; keep the two in sync.
+         let mut width = buf.len();
+ 
+         let mut sign = None;
+@@ -1877,6 +1879,15 @@ fn write_prefix(f: &mut Formatter<'_>, sign: Option<char>, prefix: Option<&str>)
+         }
+     }
+ 
++    /// Returns `true` when `pad_integral(is_nonnegative, "", digits)` writes
++    /// nothing but an optional `-` followed by `digits`: there is no `+` flag
++    /// and no width, so fill, alignment and zero-padding cannot apply and the
++    /// empty prefix makes `#` irrelevant. Precision is ignored for integers.
++    #[inline]
++    pub(crate) fn integral_unpadded(&self) -> bool {
++        self.options.flags & flags::SIGN_PLUS_FLAG == 0 && self.options.width == 0
++    }
++
+     /// Takes a string slice and emits it to the internal buffer after applying
+     /// the relevant formatting flags specified.
+     ///
+diff --git a/library/core/src/fmt/num.rs b/library/core/src/fmt/num.rs
+index 070d92537eb..05a58a2123a 100644
+--- a/library/core/src/fmt/num.rs
++++ b/library/core/src/fmt/num.rs
+@@ -140,7 +140,12 @@ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                     let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];
+ 
+                     // SAFETY: `buf` is always big enough to contain all the digits.
+-                    unsafe { f.pad_integral(true, "", self._fmt(&mut buf)) }
++                    let digits = unsafe { self._fmt(&mut buf) };
++                    if f.integral_unpadded() {
++                        // Same output as `pad_integral` without its overhead.
++                        return f.buf.write_str(digits);
++                    }
++                    f.pad_integral(true, "", digits)
+                 }
+                 #[cfg(feature = "optimize_for_size")]
+                 {
+@@ -157,11 +162,26 @@ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                 #[cfg(not(feature = "optimize_for_size"))]
+                 {
+                     const MAX_DEC_N: usize = $Unsigned::MAX.ilog10() as usize + 1;
+-                    // Buffer decimals for self with right alignment.
+-                    let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];
++                    // Buffer decimals for self with right alignment, plus one
++                    // byte in front for the minus sign.
++                    let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N + 1];
+ 
+                     // SAFETY: `buf` is always big enough to contain all the digits.
+-                    unsafe { f.pad_integral(*self >= 0, "", self.unsigned_abs()._fmt(&mut buf)) }
++                    let mut offset = unsafe { self.unsigned_abs()._fmt_inner(&mut buf) };
++                    if f.integral_unpadded() {
++                        // Same output as `pad_integral` without its overhead.
++                        if *self < 0 {
++                            offset -= 1;
++                            // SAFETY: At most MAX_DEC_N digits were written into a buffer
++                            // of MAX_DEC_N + 1 bytes, so `offset` was at least 1 before
++                            // the decrement and is in bounds now.
++                            unsafe { buf.get_unchecked_mut(offset).write(b'-') };
++                        }
++                        // SAFETY: Starting from `offset`, all elements of the slice have been set.
++                        return f.buf.write_str(unsafe { slice_buffer_to_str(&buf, offset) });
++                    }
++                    // SAFETY: Starting from `offset`, all elements of the slice have been set.
++                    f.pad_integral(*self >= 0, "", unsafe { slice_buffer_to_str(&buf, offset) })
+                 }
+                 #[cfg(feature = "optimize_for_size")]
+                 {
+@@ -627,7 +647,12 @@ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         let mut buf = [MaybeUninit::<u8>::uninit(); U128_MAX_DEC_N];
+ 
+         // SAFETY: `buf` is always big enough to contain all the digits.
+-        unsafe { f.pad_integral(true, "", self._fmt(&mut buf)) }
++        let digits = unsafe { self._fmt(&mut buf) };
++        if f.integral_unpadded() {
++            // Same output as `pad_integral` without its overhead.
++            return f.buf.write_str(digits);
++        }
++        f.pad_integral(true, "", digits)
+     }
+ }
+ 
+@@ -635,12 +660,26 @@ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+ impl fmt::Display for i128 {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         // This is not a typo, we use the maximum number of digits of `u128`, hence why we use
+-        // `U128_MAX_DEC_N`.
+-        let mut buf = [MaybeUninit::<u8>::uninit(); U128_MAX_DEC_N];
+-
+-        let is_nonnegative = *self >= 0;
+-        // SAFETY: `buf` is always big enough to contain all the digits.
+-        unsafe { f.pad_integral(is_nonnegative, "", self.unsigned_abs()._fmt(&mut buf)) }
++        // `U128_MAX_DEC_N`. The extra byte in front holds the minus sign.
++        let mut buf = [MaybeUninit::<u8>::uninit(); U128_MAX_DEC_N + 1];
++
++        // `u128::_fmt_inner` places digits relative to `U128_MAX_DEC_N`, so it
++        // gets the last `U128_MAX_DEC_N` bytes and the offset is shifted back.
++        // SAFETY: `buf[1..]` is always big enough to contain all the digits.
++        let mut offset = 1 + unsafe { self.unsigned_abs()._fmt_inner(&mut buf[1..]) };
++        if f.integral_unpadded() {
++            // Same output as `pad_integral` without its overhead.
++            if *self < 0 {
++                offset -= 1;
++                // SAFETY: The digits were written into `buf[1..]`, so `offset`
++                // was at least 1 before the decrement and is in bounds now.
++                unsafe { buf.get_unchecked_mut(offset).write(b'-') };
++            }
++            // SAFETY: Starting from `offset`, all elements of the slice have been set.
++            return f.buf.write_str(unsafe { slice_buffer_to_str(&buf, offset) });
++        }
++        // SAFETY: Starting from `offset`, all elements of the slice have been set.
++        f.pad_integral(*self >= 0, "", unsafe { slice_buffer_to_str(&buf, offset) })
+     }
+ }
+ 

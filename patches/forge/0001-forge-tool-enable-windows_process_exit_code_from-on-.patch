@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weave-toolchain <weave-toolchain@localhost>
+Date: Mon, 14 Dec 2026 13:25:37 -0700
+Subject: [PATCH 1/2] forge-tool: enable windows_process_exit_code_from on
+ rustc 1.100.0 (stable)
+
+---
+ crates/forge-tool/src/main.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/forge-tool/src/main.rs b/crates/forge-tool/src/main.rs
+index 47dd866d..7e2e138b 100644
+--- a/crates/forge-tool/src/main.rs
++++ b/crates/forge-tool/src/main.rs
+@@ -39,6 +39,8 @@
+ //!
+ //! Each refuses an option or an argument it does not read, and `-` as the
+ //! output is stdout.
++// weave: rustc 1.100.0 (stable) still gates ExitCodeExt::from_raw; forge is built with RUSTC_BOOTSTRAP=1.
++#![cfg_attr(windows, feature(windows_process_exit_code_from))]
+ 
+ mod audit;
+ mod child;

@@ -1,0 +1,762 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: McKale Olson <188405629+WeaveITMeta@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:42:36 -0700
+Subject: [PATCH] std: hash short keys with AES-128 in the default hasher
+
+On x86-64 CPUs with AES instructions (detected once per process at run
+time, or enabled at compile time), `RandomState` now hashes keys of at
+most 16 bytes with full 10-round AES-128 under a process-wide secret key,
+and longer keys with SipHash-1-3 keyed by the map's secret 16-byte key:
+
+* len <= 15: low64(AES_K(M || 0* || len ^ T))
+* len == 16: low64(AES_K(M ^ T ^ T16))
+* len >= 17: SipHash-1-3 keyed with T
+
+Each `RandomState` gets T = AES_{K_T}(per-thread counter || thread id)
+under a separate secret key, so per-map keys are unpredictable, unrelated
+and never repeat in a process (the old `k0 + 1` scheme made consecutive
+maps' hashes related by a small xor). K, K_T and T16 come from
+`hashmap_random_keys`. The secrets are published lock-free (race to store
+a pointer to a fully written slot), so there is no lock, no blocking and
+no TLS in the hash path, and a FIPS-197 known-answer test gates the AES
+path at start-up.
+
+Without AES, on other architectures, on l4re (address-derived keys) and
+in SGX (no CPUID) every hash is SipHash-1-3 exactly as before.
+`DefaultHasher::new()` still produces SipHash-1-3 with zero keys, and is
+still const. `DefaultHasher`'s `Debug` no longer prints its state, which
+can now include the map's secret key.
+
+`--cfg aes_prf_test_hooks` adds unstable, hidden hooks for injecting known
+secrets in tests, and `--cfg aes_prf_force_fallback` pretends AES is absent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ library/std/Cargo.toml               |   3 +
+ library/std/src/hash/aes_prf.rs      | 276 +++++++++++++++++++++++++
+ library/std/src/hash/aes_prf_none.rs |  34 +++
+ library/std/src/hash/mod.rs          |  15 ++
+ library/std/src/hash/random.rs       | 296 ++++++++++++++++++++++++---
+ 5 files changed, 601 insertions(+), 23 deletions(-)
+ create mode 100644 library/std/src/hash/aes_prf.rs
+ create mode 100644 library/std/src/hash/aes_prf_none.rs
+
+diff --git a/library/std/Cargo.toml b/library/std/Cargo.toml
+index 1d35b42a539..f84fd928e1b 100644
+--- a/library/std/Cargo.toml
++++ b/library/std/Cargo.toml
+@@ -166,4 +166,7 @@ check-cfg = [
+     'cfg(target_has_reliable_f16_math)',
+     'cfg(target_has_reliable_f128)',
+     'cfg(target_has_reliable_f128_math)',
++    # Default hasher: test-only hooks and a build that pretends AES is absent.
++    'cfg(aes_prf_test_hooks)',
++    'cfg(aes_prf_force_fallback)',
+ ]
+diff --git a/library/std/src/hash/aes_prf.rs b/library/std/src/hash/aes_prf.rs
+new file mode 100644
+index 00000000000..2c816b51b27
+--- /dev/null
++++ b/library/std/src/hash/aes_prf.rs
+@@ -0,0 +1,276 @@
++//! Process-wide secrets and the AES-128 primitive behind the default hasher.
++//!
++//! # Construction
++//!
++//! The message `M` is the byte stream written to the hasher (exactly what
++//! SipHash-1-3 sees). The process holds three secrets drawn from the same OS
++//! source as SipHash keys (`hashmap_random_keys`): an AES-128 key `K`, a
++//! separate AES-128 key `K_T` used only to make per-map tweaks, and a 16-byte
++//! domain tweak `T16`. Each `RandomState` holds a 16-byte per-map key
++//! `T = AES_{K_T}(ctr || tid)`, where `ctr` is a per-thread counter and `tid`
++//! the `ThreadId` (both little-endian `u64`), so no two maps in a process get
++//! the same `T`. With `X` read as a little-endian 128-bit block and `low64`
++//! the first eight output bytes as a little-endian `u64`:
++//!
++//! * `len(M) <= 15`: `X = M || 0* || len(M)` (zero-padded to 15 bytes, the
++//!   length in byte 15); hash = `low64(AES_K(X ^ T))`.
++//! * `len(M) == 16`: hash = `low64(AES_K(M ^ T ^ T16))`.
++//! * `len(M) >= 17`: SipHash-1-3 keyed with `T` (k0 = bytes 0..8, k1 = bytes
++//!   8..16, little-endian).
++//!
++//! Within each length class the encoding is collision-free, and across the
++//! 16-byte boundary two encodings collide only if `T16` is guessed (the
++//! encodings are 2^-128-almost-universal there), so for keys of at most 16
++//! hashed bytes the hash is AES-128 (a PRP) on distinct inputs. Without AES
++//! support (detected once per process), on targets without a real entropy
++//! source, or when the AES self-test fails, every `RandomState` uses
++//! SipHash-1-3 exactly as before.
++//!
++//! # Initialisation
++//!
++//! The secrets are created lazily by the first `RandomState::new` in the
++//! process and published lock-free: each initialising thread builds a
++//! complete `Secrets` in a slot of its own and then races to publish a
++//! pointer to it with one compare-exchange. No thread waits for another
++//! (unless more than `SLOTS.len()` threads initialise at the same moment), so
++//! there is no lock in any path, nothing to deadlock in a forked child, and a
++//! re-entrant call from inside the OS RNG would simply initialise again. The
++//! hash path itself never allocates, never touches TLS and never blocks: it
++//! is one `Acquire` load of the published pointer.
++#![cfg_attr(target_feature = "aes", allow(unused_unsafe))]
++
++use crate::arch::x86_64::*;
++use crate::cell::UnsafeCell;
++use crate::mem::MaybeUninit;
++use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
++use crate::sys::random::hashmap_random_keys;
++
++/// Process-wide secrets. Invariant: a `Secrets` value exists only if AES
++/// support was detected at run time and the known-answer test passed. That
++/// is what makes calling the `#[target_feature(enable = "aes")]` functions
++/// below sound.
++#[derive(Clone, Copy)]
++pub(super) struct Secrets {
++    rk: [__m128i; 11],
++    rkt: [__m128i; 11],
++    t16: u128,
++}
++
++#[inline]
++fn aes_available() -> bool {
++    if cfg!(aes_prf_force_fallback) {
++        return false;
++    }
++    crate::arch::is_x86_feature_detected!("aes")
++}
++
++#[target_feature(enable = "aes")]
++#[inline]
++fn to_m(x: u128) -> __m128i {
++    _mm_set_epi64x((x >> 64) as i64, x as i64)
++}
++
++#[target_feature(enable = "aes")]
++#[inline]
++fn from_m(v: __m128i) -> u128 {
++    let lo = _mm_cvtsi128_si64(v) as u64;
++    let hi = _mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)) as u64;
++    lo as u128 | (hi as u128) << 64
++}
++
++/// AES-128 key expansion (FIPS-197 section 5.2) with AESKEYGENASSIST.
++#[target_feature(enable = "aes")]
++fn expand(key: u128) -> [__m128i; 11] {
++    macro_rules! step {
++        ($k:expr, $rcon:expr) => {{
++            let mut k = $k;
++            let t = _mm_shuffle_epi32::<0xff>(_mm_aeskeygenassist_si128::<$rcon>(k));
++            k = _mm_xor_si128(k, _mm_slli_si128::<4>(k));
++            k = _mm_xor_si128(k, _mm_slli_si128::<4>(k));
++            k = _mm_xor_si128(k, _mm_slli_si128::<4>(k));
++            _mm_xor_si128(k, t)
++        }};
++    }
++    let k0 = to_m(key);
++    let k1 = step!(k0, 0x01);
++    let k2 = step!(k1, 0x02);
++    let k3 = step!(k2, 0x04);
++    let k4 = step!(k3, 0x08);
++    let k5 = step!(k4, 0x10);
++    let k6 = step!(k5, 0x20);
++    let k7 = step!(k6, 0x40);
++    let k8 = step!(k7, 0x80);
++    let k9 = step!(k8, 0x1b);
++    let k10 = step!(k9, 0x36);
++    [k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10]
++}
++
++/// Full 10-round AES-128 encryption of one block.
++#[target_feature(enable = "aes")]
++#[inline]
++fn encrypt(rk: &[__m128i; 11], x: __m128i) -> __m128i {
++    let mut x = _mm_xor_si128(x, rk[0]);
++    for r in &rk[1..10] {
++        x = _mm_aesenc_si128(x, *r);
++    }
++    _mm_aesenclast_si128(x, rk[10])
++}
++
++/// Low 64 bits of `AES_K(lo | hi << 64)`. Takes and returns plain integers so
++/// that, when this cannot be inlined (AES only detected at run time), the
++/// call passes everything in registers.
++#[target_feature(enable = "aes")]
++#[inline]
++fn encrypt_lo(rk: &[__m128i; 11], lo: u64, hi: u64) -> u64 {
++    _mm_cvtsi128_si64(encrypt(rk, _mm_set_epi64x(hi as i64, lo as i64))) as u64
++}
++
++#[target_feature(enable = "aes")]
++fn encrypt_full(rk: &[__m128i; 11], x: u128) -> u128 {
++    from_m(encrypt(rk, to_m(x)))
++}
++
++/// FIPS-197 appendix C.1 known-answer test.
++#[target_feature(enable = "aes")]
++fn self_test() -> bool {
++    let key = u128::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
++    let pt = u128::from_le_bytes([
++        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
++        0xff,
++    ]);
++    let want = u128::from_le_bytes([
++        0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5,
++        0x5a,
++    ]);
++    encrypt_full(&expand(key), pt) == want
++}
++
++/// Length of the raw secret material: `K`, then `K_T`, then `T16`.
++pub(super) const RAW_LEN: usize = 48;
++
++impl Secrets {
++    /// `None` if AES is unavailable or fails the known-answer test.
++    fn from_raw(raw: &[u8; RAW_LEN]) -> Option<Secrets> {
++        if !aes_available() {
++            return None;
++        }
++        let rd = |at: usize| u128::from_le_bytes(raw[at..at + 16].try_into().unwrap());
++        // SAFETY: AES support was detected just above.
++        unsafe {
++            if !self_test() {
++                return None;
++            }
++            Some(Secrets { rk: expand(rd(0)), rkt: expand(rd(16)), t16: rd(32) })
++        }
++    }
++
++    #[inline(always)]
++    pub(super) fn t16(&self) -> u128 {
++        self.t16
++    }
++
++    /// `low64(AES_K(x))`.
++    #[inline(always)]
++    pub(super) fn prf_lo(&self, x: u128) -> u64 {
++        // SAFETY: a `Secrets` exists only if AES support was detected.
++        unsafe { encrypt_lo(&self.rk, x as u64, (x >> 64) as u64) }
++    }
++
++    /// The per-map key `AES_{K_T}(ctr | tid << 64)`, as `(k0, k1)`.
++    pub(super) fn tweak(&self, tid: u64, ctr: u64) -> (u64, u64) {
++        // SAFETY: a `Secrets` exists only if AES support was detected.
++        let t = unsafe { encrypt_full(&self.rkt, ctr as u128 | (tid as u128) << 64) };
++        (t as u64, (t >> 64) as u64)
++    }
++}
++
++struct Slot(UnsafeCell<MaybeUninit<Secrets>>);
++
++// SAFETY: each slot is written by exactly one thread, the one that claimed its
++// index from `NEXT`, before a pointer to it is published; after publication
++// it is only read, and it is never written again.
++unsafe impl Sync for Slot {}
++
++const EMPTY: Slot = Slot(UnsafeCell::new(MaybeUninit::uninit()));
++static SLOTS: [Slot; 4] = [EMPTY, EMPTY, EMPTY, EMPTY];
++static NEXT: AtomicUsize = AtomicUsize::new(0);
++static PUBLISHED: AtomicPtr<Secrets> = AtomicPtr::new(crate::ptr::null_mut());
++/// Set if the known-answer test ever failed, so that later `RandomState`s do
++/// not repeat the attempt. The decision is the same every time: the test is
++/// deterministic.
++static DISABLED: AtomicBool = AtomicBool::new(false);
++
++/// The published secrets, or `None` while none exist (no AES support, or no
++/// `RandomState` created yet).
++#[inline(always)]
++pub(super) fn secrets() -> Option<&'static Secrets> {
++    let p = PUBLISHED.load(Ordering::Acquire);
++    // SAFETY: a non-null pointer was published with `Release` ordering after
++    // the slot it points to was fully written, and that slot is never written
++    // again, so it is valid for reads for the rest of the process.
++    if p.is_null() { None } else { Some(unsafe { &*p }) }
++}
++
++/// Publishes `s` unless another thread published first. `Ok` if `s` itself
++/// was published, `Err` with the winner otherwise.
++fn publish(s: Secrets) -> Result<&'static Secrets, &'static Secrets> {
++    let i = NEXT.fetch_add(1, Ordering::Relaxed);
++    let Some(slot) = SLOTS.get(i) else {
++        // More concurrent initialisers than slots: one of the slot owners is
++        // about to publish, which needs no further help from anyone.
++        loop {
++            if let Some(w) = secrets() {
++                return Err(w);
++            }
++            crate::hint::spin_loop();
++        }
++    };
++    let slot = slot.0.get();
++    // SAFETY: `fetch_add` handed index `i` to this call only, and nothing
++    // reads the slot before the pointer to it is published below.
++    unsafe { (*slot).write(s) };
++    match PUBLISHED.compare_exchange(
++        crate::ptr::null_mut(),
++        slot.cast(),
++        Ordering::AcqRel,
++        Ordering::Acquire,
++    ) {
++        // SAFETY: the slot was fully written above and is never written again.
++        Ok(_) => Ok(unsafe { &*slot.cast::<Secrets>() }),
++        // SAFETY: see `secrets`.
++        Err(p) => Err(unsafe { &*p }),
++    }
++}
++
++/// Returns the secrets, creating them if this is the first call in the
++/// process. `None` means this process uses SipHash-1-3 for every map.
++#[inline]
++pub(super) fn secrets_or_init() -> Option<&'static Secrets> {
++    secrets().or_else(init)
++}
++
++#[cold]
++fn init() -> Option<&'static Secrets> {
++    if !aes_available() || DISABLED.load(Ordering::Relaxed) {
++        return None;
++    }
++    let mut raw = [0u8; RAW_LEN];
++    for chunk in raw.chunks_exact_mut(16) {
++        let (a, b) = hashmap_random_keys();
++        chunk[..8].copy_from_slice(&a.to_le_bytes());
++        chunk[8..].copy_from_slice(&b.to_le_bytes());
++    }
++    match Secrets::from_raw(&raw) {
++        Some(s) => Some(publish(s).unwrap_or_else(|w| w)),
++        None => {
++            DISABLED.store(true, Ordering::Relaxed);
++            None
++        }
++    }
++}
++
++/// Test hook: install known secrets before any `RandomState` exists.
++#[cfg(aes_prf_test_hooks)]
++pub(super) fn install_test_secrets(raw: &[u8; RAW_LEN]) -> bool {
++    secrets().is_none() && Secrets::from_raw(raw).is_some_and(|s| publish(s).is_ok())
++}
+diff --git a/library/std/src/hash/aes_prf_none.rs b/library/std/src/hash/aes_prf_none.rs
+new file mode 100644
+index 00000000000..3d5736c7910
+--- /dev/null
++++ b/library/std/src/hash/aes_prf_none.rs
+@@ -0,0 +1,34 @@
++//! Targets without the AES path: every `RandomState` uses SipHash-1-3.
++
++/// Uninhabited: no secrets ever exist on these targets.
++pub(super) enum Secrets {}
++
++impl Secrets {
++    pub(super) fn t16(&self) -> u128 {
++        match *self {}
++    }
++    pub(super) fn prf_lo(&self, _: u128) -> u64 {
++        match *self {}
++    }
++    pub(super) fn tweak(&self, _: u64, _: u64) -> (u64, u64) {
++        match *self {}
++    }
++}
++
++#[cfg_attr(not(aes_prf_test_hooks), allow(dead_code))]
++pub(super) const RAW_LEN: usize = 48;
++
++#[inline(always)]
++pub(super) fn secrets() -> Option<&'static Secrets> {
++    None
++}
++
++#[inline(always)]
++pub(super) fn secrets_or_init() -> Option<&'static Secrets> {
++    None
++}
++
++#[cfg(aes_prf_test_hooks)]
++pub(super) fn install_test_secrets(_: &[u8; RAW_LEN]) -> bool {
++    false
++}
+diff --git a/library/std/src/hash/mod.rs b/library/std/src/hash/mod.rs
+index e5ef9e33597..c6b4556db48 100644
+--- a/library/std/src/hash/mod.rs
++++ b/library/std/src/hash/mod.rs
+@@ -82,6 +82,18 @@
+ //! ```
+ #![stable(feature = "rust1", since = "1.0.0")]
+ 
++// The AES path needs AES-NI (detected at run time), a little-endian 64-bit
++// target, CPUID (not available inside SGX enclaves) and a real entropy source
++// (l4re derives its keys from addresses).
++#[cfg_attr(
++    all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx"))),
++    path = "aes_prf.rs"
++)]
++#[cfg_attr(
++    not(all(target_arch = "x86_64", not(any(target_os = "l4re", target_env = "sgx")))),
++    path = "aes_prf_none.rs"
++)]
++mod aes_prf;
+ pub(crate) mod random;
+ 
+ #[stable(feature = "rust1", since = "1.0.0")]
+@@ -89,3 +101,6 @@
+ 
+ #[stable(feature = "std_hash_exports", since = "1.76.0")]
+ pub use self::random::{DefaultHasher, RandomState};
++#[cfg(aes_prf_test_hooks)]
++#[unstable(feature = "aes_prf_test_hooks", issue = "none")]
++pub use self::random::{__aes_prf_active, __aes_prf_install_test_secrets};
+diff --git a/library/std/src/hash/random.rs b/library/std/src/hash/random.rs
+index b9c21ab2d6a..63663245e60 100644
+--- a/library/std/src/hash/random.rs
++++ b/library/std/src/hash/random.rs
+@@ -7,7 +7,8 @@
+ //!
+ //! [`collections`]: crate::collections
+ 
+-use super::{BuildHasher, Hasher, SipHasher13};
++use super::aes_prf::{self, Secrets};
++use super::{BuildHasher, Hash, Hasher, SipHasher13};
+ use crate::cell::Cell;
+ use crate::fmt;
+ use crate::sys::random::hashmap_random_keys;
+@@ -18,6 +19,12 @@
+ /// [`Hasher`], but the hashers created by two different `RandomState`
+ /// instances are unlikely to produce the same result for the same values.
+ ///
++/// The hashing algorithm is not specified and may change. Currently, on
++/// x86-64 CPUs with AES instructions, keys of at most 16 hashed bytes are
++/// hashed with the AES-128 block cipher under a process-wide secret key and a
++/// secret per-map key, and longer keys with SipHash-1-3 under the per-map
++/// key; elsewhere every key is hashed with SipHash-1-3.
++///
+ /// [`HashMap`]: crate::collections::HashMap
+ ///
+ /// # Examples
+@@ -53,6 +60,20 @@ impl RandomState {
+     #[must_use]
+     #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
+     pub fn new() -> RandomState {
++        if let Some(s) = aes_prf::secrets_or_init() {
++            // A fresh, unpredictable per-map key that never repeats within the
++            // process: AES under a key of its own over (per-thread counter,
++            // thread id). Unlike `k0 + 1` below, consecutive maps are unrelated.
++            thread_local!(static COUNTER: Cell<u64> = const { Cell::new(0) });
++            let ctr = COUNTER.with(|c| {
++                let v = c.get();
++                c.set(v + 1);
++                v
++            });
++            let (k0, k1) = s.tweak(crate::thread::current_id().as_u64().get(), ctr);
++            return RandomState { k0, k1 };
++        }
++
+         // Historically this function did not cache keys from the OS and instead
+         // simply always called `rand::thread_rng().gen()` twice. In #31356 it
+         // was discovered, however, that because we re-seed the thread-local RNG
+@@ -76,12 +97,71 @@ pub fn new() -> RandomState {
+     }
+ }
+ 
++impl RandomState {
++    /// Test hook: a `RandomState` with the given per-map key.
++    #[cfg(aes_prf_test_hooks)]
++    #[doc(hidden)]
++    #[unstable(feature = "aes_prf_test_hooks", issue = "none")]
++    pub fn __from_raw_keys(k0: u64, k1: u64) -> RandomState {
++        RandomState { k0, k1 }
++    }
++
++    /// Test hook: this `RandomState`'s per-map key.
++    #[cfg(aes_prf_test_hooks)]
++    #[doc(hidden)]
++    #[unstable(feature = "aes_prf_test_hooks", issue = "none")]
++    pub fn __raw_keys(&self) -> (u64, u64) {
++        (self.k0, self.k1)
++    }
++}
++
++/// Test hook: installs known process-wide secrets (48 bytes: `K`, `K_T`,
++/// `T16`). Succeeds only before the first `RandomState` of the process and
++/// only if the AES path is available.
++#[cfg(aes_prf_test_hooks)]
++#[doc(hidden)]
++#[unstable(feature = "aes_prf_test_hooks", issue = "none")]
++pub fn __aes_prf_install_test_secrets(raw: &[u8; 48]) -> bool {
++    aes_prf::install_test_secrets(raw)
++}
++
++/// Test hook: whether this process hashes with the AES path.
++#[cfg(aes_prf_test_hooks)]
++#[doc(hidden)]
++#[unstable(feature = "aes_prf_test_hooks", issue = "none")]
++pub fn __aes_prf_active() -> bool {
++    aes_prf::secrets().is_some()
++}
++
+ #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
+ impl BuildHasher for RandomState {
+     type Hasher = DefaultHasher;
+     #[inline]
+     fn build_hasher(&self) -> DefaultHasher {
+-        DefaultHasher(SipHasher13::new_with_keys(self.k0, self.k1))
++        match aes_prf::secrets() {
++            Some(s) => DefaultHasher(Inner::short(s, self.k0, self.k1)),
++            None => DefaultHasher(Inner::Sip(SipHasher13::new_with_keys(self.k0, self.k1))),
++        }
++    }
++
++    #[inline]
++    fn hash_one<T: Hash>(&self, x: T) -> u64 {
++        // Same result as the provided method (build_hasher, hash, finish).
++        // Each arm hashes through a hasher type of its own, so `T::hash` is
++        // instantiated once per mode and the AES arm starts from a statically
++        // known empty state instead of a run-time mode tag.
++        match aes_prf::secrets() {
++            Some(s) => {
++                let mut h = AesFirst(Inner::short(s, self.k0, self.k1));
++                x.hash(&mut h);
++                h.0.finish()
++            }
++            None => {
++                let mut h = SipOnly(SipHasher13::new_with_keys(self.k0, self.k1));
++                x.hash(&mut h);
++                h.0.finish()
++            }
++        }
+     }
+ }
+ 
+@@ -89,9 +169,192 @@ fn build_hasher(&self) -> DefaultHasher {
+ ///
+ /// The internal algorithm is not specified, and so it and its hashes should
+ /// not be relied upon over releases.
+-#[derive(Clone, Debug)]
++#[derive(Clone)]
+ #[stable(feature = "hashmap_build_hasher", since = "1.7.0")]
+-pub struct DefaultHasher(SipHasher13);
++pub struct DefaultHasher(Inner);
++
++/// The hashing mode. `DefaultHasher::new()`, and every hasher on a target or
++/// CPU without the AES path, is `Sip`. A hasher from an AES-mode
++/// `RandomState` starts as `Short` and becomes `Sip` (keyed with the map's
++/// key, after replaying the bytes so far) once more than 16 bytes have been
++/// written.
++#[derive(Clone)]
++enum Inner {
++    Sip(SipHasher13),
++    Short(Short),
++}
++
++#[derive(Clone, Copy)]
++struct Short {
++    secrets: &'static Secrets,
++    /// The map's 16-byte key `T`: the AES tweak here, the SipHash key after a
++    /// spill.
++    key: u128,
++    /// The bytes written so far, little-endian packed; bytes `len..` are 0.
++    buf: u128,
++    /// `0..=16`.
++    len: usize,
++}
++
++/// Little-endian load of `b.len() <= 16` bytes without reading outside `b`.
++#[inline(always)]
++fn load_le(b: &[u8]) -> u128 {
++    let n = b.len();
++    if n >= 8 {
++        let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
++        let hi = u64::from_le_bytes(b[n - 8..].try_into().unwrap());
++        // Overlapping bytes are equal and land in the same position.
++        lo as u128 | (hi as u128) << (8 * (n - 8))
++    } else if n >= 4 {
++        let lo = u32::from_le_bytes(b[..4].try_into().unwrap());
++        let hi = u32::from_le_bytes(b[n - 4..].try_into().unwrap());
++        (lo as u64 | (hi as u64) << (8 * (n - 4))) as u128
++    } else if n > 0 {
++        (b[0] as u64 | (b[n / 2] as u64) << (8 * (n / 2)) | (b[n - 1] as u64) << (8 * (n - 1)))
++            as u128
++    } else {
++        0
++    }
++}
++
++impl Inner {
++    #[inline(always)]
++    fn short(secrets: &'static Secrets, k0: u64, k1: u64) -> Inner {
++        Inner::Short(Short { secrets, key: k0 as u128 | (k1 as u128) << 64, buf: 0, len: 0 })
++    }
++
++    /// Appends `bytes`, of which there are `n`. `v` holds them little-endian
++    /// (zero above byte `n`) and is only used while the total stays at most
++    /// 16 bytes.
++    #[inline(always)]
++    fn push(&mut self, v: u128, n: usize, bytes: &[u8]) {
++        match self {
++            Inner::Sip(h) => h.write(bytes),
++            Inner::Short(s) => {
++                if s.len + n <= 16 {
++                    // A shift of 128 needs `s.len == 16`, hence `n == 0` and
++                    // `v == 0`: the wrapping shift then leaves `buf` alone.
++                    s.buf |= v.wrapping_shl(8 * s.len as u32);
++                    s.len += n;
++                } else {
++                    self.spill(bytes);
++                }
++            }
++        }
++    }
++
++    /// The message outgrew 16 bytes: switch to SipHash-1-3 keyed with the
++    /// map's key, replay the bytes so far, then append `bytes`.
++    #[inline]
++    fn spill(&mut self, bytes: &[u8]) {
++        let Inner::Short(s) = *self else { unreachable!() };
++        *self = Inner::Sip(SipHasher13::new_with_keys(s.key as u64, (s.key >> 64) as u64));
++        let Inner::Sip(h) = self else { unreachable!() };
++        if s.len > 0 {
++            h.write(&s.buf.to_le_bytes()[..s.len]);
++        }
++        h.write(bytes);
++    }
++
++    #[inline(always)]
++    fn finish(&self) -> u64 {
++        match self {
++            Inner::Sip(h) => h.finish(),
++            Inner::Short(s) => {
++                let x = if s.len == 16 {
++                    s.buf ^ s.secrets.t16()
++                } else {
++                    // `len <= 15`: byte 15 is free and carries the length.
++                    s.buf | (s.len as u128) << 120
++                };
++                s.secrets.prf_lo(x ^ s.key)
++            }
++        }
++    }
++}
++
++// Integer writes feed native-endian bytes. Those equal the little-endian
++// packing `Short` uses because the AES path only exists on x86-64.
++macro_rules! impl_hasher {
++    ($(#[$attr:meta])* $ty:ident) => {
++        $(#[$attr])*
++        impl Hasher for $ty {
++            #[inline]
++            fn write(&mut self, msg: &[u8]) {
++                let v = if msg.len() <= 16 { load_le(msg) } else { 0 };
++                self.0.push(v, msg.len(), msg)
++            }
++            #[inline]
++            fn write_u8(&mut self, i: u8) {
++                self.0.push(i as u128, 1, &i.to_ne_bytes())
++            }
++            #[inline]
++            fn write_u16(&mut self, i: u16) {
++                self.0.push(i as u128, 2, &i.to_ne_bytes())
++            }
++            #[inline]
++            fn write_u32(&mut self, i: u32) {
++                self.0.push(i as u128, 4, &i.to_ne_bytes())
++            }
++            #[inline]
++            fn write_u64(&mut self, i: u64) {
++                self.0.push(i as u128, 8, &i.to_ne_bytes())
++            }
++            #[inline]
++            fn write_u128(&mut self, i: u128) {
++                self.0.push(i, 16, &i.to_ne_bytes())
++            }
++            #[inline]
++            fn write_usize(&mut self, i: usize) {
++                self.0.push(i as u128, size_of::<usize>(), &i.to_ne_bytes())
++            }
++            #[inline]
++            fn write_length_prefix(&mut self, len: usize) {
++                self.write_usize(len)
++            }
++            #[inline]
++            fn write_str(&mut self, s: &str) {
++                // The byte stream SipHash-1-3 sees for a `str`.
++                self.write(s.as_bytes());
++                self.write_u8(0xFF);
++            }
++            #[inline]
++            fn finish(&self) -> u64 {
++                self.0.finish()
++            }
++        }
++    };
++}
++
++impl_hasher!(
++    #[stable(feature = "hashmap_default_hasher", since = "1.13.0")]
++    DefaultHasher
++);
++
++/// `Inner` under another type, for the AES arm of `RandomState::hash_one`.
++struct AesFirst(Inner);
++impl_hasher!(AesFirst);
++
++/// Exactly the forwarding `DefaultHasher` did before the AES path existed,
++/// for the SipHash arm of `RandomState::hash_one`.
++struct SipOnly(SipHasher13);
++
++impl Hasher for SipOnly {
++    #[inline]
++    fn write(&mut self, msg: &[u8]) {
++        self.0.write(msg)
++    }
++
++    #[inline]
++    fn write_str(&mut self, s: &str) {
++        self.0.write_str(s);
++    }
++
++    #[inline]
++    fn finish(&self) -> u64 {
++        self.0.finish()
++    }
++}
+ 
+ impl DefaultHasher {
+     /// Creates a new `DefaultHasher`.
+@@ -104,7 +367,7 @@ impl DefaultHasher {
+     #[rustc_const_unstable(feature = "const_default", issue = "143894")]
+     #[must_use]
+     pub const fn new() -> DefaultHasher {
+-        DefaultHasher(SipHasher13::new_with_keys(0, 0))
++        DefaultHasher(Inner::Sip(SipHasher13::new_with_keys(0, 0)))
+     }
+ }
+ 
+@@ -121,24 +384,11 @@ fn default() -> DefaultHasher {
+     }
+ }
+ 
+-#[stable(feature = "hashmap_default_hasher", since = "1.13.0")]
+-impl Hasher for DefaultHasher {
+-    // The underlying `SipHasher13` doesn't override the other
+-    // `write_*` methods, so it's ok not to forward them here.
+-
+-    #[inline]
+-    fn write(&mut self, msg: &[u8]) {
+-        self.0.write(msg)
+-    }
+-
+-    #[inline]
+-    fn write_str(&mut self, s: &str) {
+-        self.0.write_str(s);
+-    }
+-
+-    #[inline]
+-    fn finish(&self) -> u64 {
+-        self.0.finish()
++#[stable(feature = "std_debug", since = "1.16.0")]
++impl fmt::Debug for DefaultHasher {
++    /// Prints no state: the state can include the map's secret key.
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("DefaultHasher").finish_non_exhaustive()
+     }
+ }
+ 

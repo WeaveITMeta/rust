@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: McKale Olson <188405629+WeaveITMeta@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 12:04:41 -0700
+Subject: [PATCH] std: embed a build marker in every binary that links this std
+
+Add `rt::WEAVE_STD_ID`, a `#[used(linker)]` byte string
+`weave-std/1.100.0/<id>`, so that a shipped binary, stripped or not, can
+be identified as linking this build of the standard library with a plain
+byte search. `<id>` comes from the `WEAVE_STD_ID` environment variable at
+build time (the toolchain script sets it to the short commit of the
+library source) and falls back to `unknown`.
+
+`used(linker)` keeps the static through linker garbage collection
+(`/OPT:REF`, `--gc-sections`) and LTO. The marker is never read, so
+behaviour and the public API are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ library/std/build.rs  | 4 ++++
+ library/std/src/rt.rs | 6 ++++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/library/std/build.rs b/library/std/build.rs
+index b41986b41f2..192d9c0560e 100644
+--- a/library/std/build.rs
++++ b/library/std/build.rs
+@@ -2,6 +2,10 @@
+ 
+ fn main() {
+     println!("cargo:rerun-if-changed=build.rs");
++    // Build identifier embedded by `rt::WEAVE_STD_ID`.
++    println!("cargo:rerun-if-env-changed=WEAVE_STD_ID");
++    let weave_std_id = env::var("WEAVE_STD_ID").unwrap_or_else(|_| "unknown".to_owned());
++    println!("cargo:rustc-env=WEAVE_STD_ID={weave_std_id}");
+     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH was not set");
+     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS was not set");
+     let target_vendor =
+diff --git a/library/std/src/rt.rs b/library/std/src/rt.rs
+index 35d17d56ddd..c9025777055 100644
+--- a/library/std/src/rt.rs
++++ b/library/std/src/rt.rs
+@@ -26,6 +26,12 @@
+ use crate::thread::{self, main_thread};
+ use crate::{mem, panic, sys};
+ 
++/// Marks every binary that links this build of the standard library, so that a shipped
++/// (even stripped) binary can be identified by a plain byte search for `weave-std/`.
++/// Never read at run time; `used(linker)` keeps it through linker garbage collection.
++#[used(linker)]
++static WEAVE_STD_ID: &[u8] = concat!("weave-std/1.100.0/", env!("WEAVE_STD_ID")).as_bytes();
++
+ // This function is needed by the panic runtime.
+ #[cfg(not(test))]
+ #[rustc_std_internal_symbol]
