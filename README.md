@@ -1,4 +1,4 @@
-# weave toolchain
+# Weave Forge
 
 Weave is a Rust toolchain built from the official Rust release plus a small set of
 standard-library patches, with an optional build that uses
