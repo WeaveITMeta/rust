@@ -35,6 +35,10 @@ if [ ! -x "$H/bin/rustc" ]; then
 fi
 DRV=$(basename "$H"/lib/librustc_driver-*.so .so)
 [ -f "$H/lib/rustlib/$HOSTT/lib/$DRV.rmeta" ] || die "rustc-dev does not match $DRV"
+# rustc-dev ships a second librustc_driver in lib/rustlib/<host>/lib, and cargo puts that folder on
+# LD_LIBRARY_PATH for build scripts, so a build script that runs rustc loads that copy, whose RUNPATH
+# ($ORIGIN/../lib) has no libLLVM. Link libLLVM beside it (host build toolchain only, never shipped).
+for f in "$H"/lib/libLLVM*; do ln -sfn "../../../$(basename "$f")" "$H/lib/rustlib/$HOSTT/lib/$(basename "$f")"; done
 echo "host toolchain: $H ($DRV)"
 
 # 2. source: clone (or reuse) + worktree at the pinned commit + patches/forge via git am
