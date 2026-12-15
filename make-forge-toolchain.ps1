@@ -32,6 +32,10 @@ function Fail([string]$m) { throw "make-forge-toolchain: $m" }
 $OutDir = [IO.Path]::GetFullPath($OutDir).TrimEnd('\')
 if (Test-Path $OutDir) { Fail "$OutDir exists; remove it first (a toolchain is never overwritten in place)" }
 $lock = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'forge\forge.lock.psd1')
+# A base with a WEAVE-FORGE.txt is an earlier weave-forge toolchain (reusing its Forge-built std).
+$baseInfo = Join-Path $WeaveToolchain 'WEAVE-FORGE.txt'
+$baseForge = if (Test-Path $baseInfo) { "$(@(Get-Content $baseInfo | Where-Object { $_ -match '^name:' }) -replace '^name:\s*', '')".Trim() } else { '' }
+if ((Test-Path $baseInfo) -and -not $baseForge) { $baseForge = 'an earlier weave-forge build' }
 
 $stage = "$OutDir.staging"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
@@ -87,7 +91,7 @@ $sha = { param($p) (Get-FileHash -Algorithm SHA256 $p).Hash.ToLowerInvariant() }
     'WEAVE + FORGE TOOLCHAIN'
     "name:        $(Split-Path $OutDir -Leaf)"
     "built:       $(Get-Date -Format o) on $env:COMPUTERNAME"
-    "weave base:  copied from $WeaveToolchain (a build-weave.ps1 output; its WEAVE-TOOLCHAIN.txt is kept)"
+    "weave base:  copied from $WeaveToolchain (its WEAVE-TOOLCHAIN.txt is kept)$(if ($baseForge) { "; the base was a Forge toolchain itself ($baseForge): its std is reused, its plugin and forge.exe are replaced" })"
     "forge:       $($lock.Tag) $($lock.Commit), patches: $(@(Get-ChildItem (Join-Path $PSScriptRoot 'patches\forge') -Filter *.patch -ErrorAction SilentlyContinue).Count)"
     "plugin:      $(& $sha $pluginDst)  lib\rustlib\$Host_\codegen-backends\rustc_codegen_forge-$rel.dll"
     "forge.exe:   $(& $sha (Join-Path $stage 'bin\forge.exe'))  bin\forge.exe"

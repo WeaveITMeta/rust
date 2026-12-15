@@ -8,7 +8,8 @@
   1. Host toolchain <WorkRoot>\host\<release>-dev: a copy of the official rustup toolchain plus the
      official rustc-dev component (tarball checked against forge\rustc-dev.psd1). The rustup
      toolchain itself is never modified (rustc-dev there would break make-toolchain.ps1).
-  2. Source: a detached git worktree of -ForgeClone at forge\forge.lock.psd1's commit, with
+  2. Source: a detached git worktree <WorkRoot>\src-<commit12>-<series hash> of -ForgeClone at
+     forge\forge.lock.psd1's commit, with
      patches\forge\*.patch applied by `git am --3way` (API drift between Forge's target rustc and
      weave's 1.100.0 lives there, generated with git, never applied by hand).
   3. `cargo build --release --locked -p rustc_codegen_forge -p forge-tool` with that compiler
@@ -70,7 +71,11 @@ if ($LASTEXITCODE -ne 0) { Invoke-Git -C $ForgeClone fetch --no-tags origin "ref
 $tagCommit = (& git.exe -C $ForgeClone rev-parse "$($lock.Tag)^{commit}")
 if ($tagCommit -ne $lock.Commit) { Fail "tag $($lock.Tag) is $tagCommit, lock says $($lock.Commit) (tag moved?)" }
 $patches = @(Get-ChildItem (Join-Path $PSScriptRoot 'patches\forge') -Filter '*.patch' -ErrorAction SilentlyContinue | Sort-Object Name)
-$src = Join-Path $WorkRoot "src-$short"
+# The worktree is named after the series too, so a changed or added patch never reuses a worktree
+# made from another series.
+$seriesId = ($patches | ForEach-Object { "$($_.Name) $((Get-FileHash -Algorithm SHA256 $_.FullName).Hash)" }) -join "`n"
+$series = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seriesId))).Substring(0, 8).ToLowerInvariant()
+$src = Join-Path $WorkRoot "src-$short-$series"
 if (-not (Test-Path $src)) {
     Invoke-Git -C $ForgeClone worktree add --detach $src $lock.Commit
     foreach ($p in $patches) {

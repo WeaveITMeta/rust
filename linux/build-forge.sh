@@ -41,7 +41,9 @@ echo "host toolchain: $H ($DRV)"
 C=$W/forge-src
 [ -d "$C/.git" ] || git clone --no-checkout "${FORGE_CLONE_FROM:-$REPO}" "$C"
 git -C "$C" cat-file -e "$COMMIT^{commit}" 2>/dev/null || git -C "$C" fetch --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
-S=$W/src-${COMMIT:0:12}
+# Named after the patch series too: a changed or added patch never reuses another series' worktree.
+SERIES=$(for p in "$HERE"/patches/forge/*.patch; do [ -e "$p" ] && echo "$(basename "$p") $(sha256sum < "$p" | cut -c1-64)"; done | sha256sum | cut -c1-8)
+S=$W/src-${COMMIT:0:12}-$SERIES
 if [ ! -d "$S" ]; then
   git -C "$C" worktree add --detach "$S" "$COMMIT"
   for p in "$HERE"/patches/forge/*.patch; do

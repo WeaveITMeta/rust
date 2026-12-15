@@ -32,7 +32,7 @@ Haswell (Intel) or Excavator/Zen (AMD) CPU or newer. Other targets use their bas
 | Name | Code generator | Use |
 |---|---|---|
 | `weave-1.100.0-v3` | LLVM (official) | release builds |
-| `weave-1.100.0-v3-forge` | Prism Forge v0.2.1, LLVM fallback off | fast check and test builds |
+| `weave-1.100.0-v3-forge` | Prism Forge v0.2.1 plus `patches/forge`, LLVM fallback off | fast check and test builds |
 
 In the Forge toolchain, Forge compiles your crates, their dependencies, build scripts,
 proc-macros and the standard library. LLVM is still present in these places: inside the
@@ -94,8 +94,18 @@ and `FORGE_EXPERIMENTAL_WINDOWS=1` on Windows).
   longer applies stops the run with the conflicted files listed. After fixing,
   `export-weave.ps1` regenerates the series.
 - New Forge release: `pwsh -File update-forge.ps1 <tag>`. It re-pins `forge/forge.lock.psd1`
-  and reruns the build. `patches/forge/` holds the two small patches Forge needs to build
-  against a stable compiler and to compile proc-macros on Windows.
+  and reruns the build. `patches/forge/` holds four small patches on the pinned Forge:
+  - `0001` lets Forge build against a stable compiler;
+  - `0002` compiles proc-macros with Forge on Windows;
+  - `0003` fixes `LNK1223: invalid .pdata contributions` from MSVC `link.exe` on very large
+    crates (a codegen unit too big for one section per function put hot and cold code under
+    one `.pdata`);
+  - `0004` passes rustc its arguments in a file on Windows when Forge's added flags would make
+    the command line too long (`os error 206`), so long target paths work.
+
+  `build-forge` makes the Forge source worktree `src-<commit>-<series hash>`, so a changed
+  patch series always gets a fresh worktree. Drop a patch once the Forge release it targets
+  includes the fix.
 
 ## License
 

@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weave-toolchain <weave-toolchain@localhost>
+Date: Mon, 14 Dec 2026 16:28:05 -0700
+Subject: [PATCH 3/4] forge-object: give shared cold text its own .pdata on
+ COFF
+
+A codegen unit whose functions would need more than 60,000 sections
+(or any unit built with -Zfunction-sections=no) puts its functions in
+one shared .text, cold and noreturn ones in one shared .text$z. Both
+kinds were described by a single shared .pdata section. MSVC link.exe
+rejects that object: "fatal error LNK1223: invalid or corrupt file:
+file contains invalid .pdata contributions". rust-lld accepts it, so
+only link.exe builds of very large crates failed (a debug Slint app
+crate with CodeView, one .debug$S per function, is one).
+
+Functions in the shared .text$z now get a .pdata section of their own,
+so each contribution describes one code section, in address order.
+---
+ crates/forge-object/src/coff.rs | 48 +++++++++++++++++++++++++++++++--
+ 1 file changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/crates/forge-object/src/coff.rs b/crates/forge-object/src/coff.rs
+index a664cfc2..0e636d4c 100644
+--- a/crates/forge-object/src/coff.rs
++++ b/crates/forge-object/src/coff.rs
+@@ -533,7 +533,13 @@ pub(crate) fn write(
+         )
+         .map_err(|e| ObjectError(e.to_string()))
+     };
+-    let (mut shared_xdata, mut shared_pdata) = (None, None);
++    // Functions without a section of their own share `.text`, or `.text$z`
++    // when cold. Each of the two gets its own `.pdata`: link.exe rejects a
++    // `.pdata` contribution whose entries describe functions in both
++    // (LNK1223, "invalid .pdata contributions"). This is the layout of a
++    // codegen unit too large for one section per function, or of
++    // `-Zfunction-sections=no`.
++    let (mut shared_xdata, mut shared_pdata, mut shared_cold_pdata) = (None, None, None);
+     // Both prologue operations and LSDA ranges are function-relative. All
+     // handlers in the module use the same personality. One complete record
+     // can therefore serve each live function with this pair of byte strings.
+@@ -667,7 +673,8 @@ pub(crate) fn write(
+                 }
+                 (sec, off)
+             };
+-            let psec = section(&mut obj, b".pdata", if own { &mut associated[leader].1 } else { &mut shared_pdata });
++            let shared = if Some(placements[k].0) == shared_cold_text { &mut shared_cold_pdata } else { &mut shared_pdata };
++            let psec = section(&mut obj, b".pdata", if own { &mut associated[leader].1 } else { shared });
+             // ADDR32NB encodes the offset in place. A shared .xdata needs
+             // just its section symbol, even when it holds thousands of records.
+             let xsym = obj.section_symbol(xsec);
+@@ -2390,6 +2397,43 @@ block0(v0: i64):
+         assert_eq!(hot_sec.name().unwrap(), ".text");
+     }
+ 
++    /// Shared `.text` and `.text$z` (no function sections, or a codegen unit
++    /// over the section limit): every `.pdata` contribution must describe
++    /// functions of one code section only, in address order, or link.exe
++    /// fails with LNK1223 "invalid .pdata contributions".
++    #[test]
++    fn shared_hot_and_cold_text_get_separate_pdata() {
++        let mut m = forge_ir::Module::new();
++        let names = ["hot_a", "cold_b", "hot_c", "cold_d", "hot_e"];
++        let ids: Vec<_> = names.iter().map(|n| m.declare_func(n, Default::default(), Linkage::Export)).collect();
++        let funcs: Vec<_> = ids.iter().zip(names).map(|(&id, n)| {
++            let code = vec![0x90; 8];
++            let unwind = UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 8, ranges: vec![], cxx: None };
++            (id, CompiledFunction { code, align: 16, num_insts: 8, unwind, cold: n.starts_with("cold"), ..Default::default() })
++        }).collect();
++        let triple = Triple::parse(MSVC).unwrap();
++        let opts = ObjectOptions { unwind_info: true, function_sections: false, ..Default::default() };
++        let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
++        let obj = object::File::parse(&*bytes).unwrap();
++        let sec_of = |n: &str| obj.section_by_index(obj.symbol_by_name(n).unwrap().section_index().unwrap()).unwrap().name().unwrap().to_string();
++        assert_eq!(names.map(sec_of), [".text", ".text$z", ".text", ".text$z", ".text"]);
++        let mut described = Vec::new();
++        for pdata in obj.sections().filter(|s| s.name() == Ok(".pdata")) {
++            // (code section, symbol address) of each entry's BeginAddress.
++            let begins: Vec<(String, u64)> = pdata.relocations().filter(|(off, _)| off % 12 == 0).map(|(_, r)| {
++                let object::RelocationTarget::Symbol(s) = r.target() else { panic!() };
++                let s = obj.symbol_by_index(s).unwrap();
++                (obj.section_by_index(s.section_index().unwrap()).unwrap().name().unwrap().to_string(), s.address())
++            }).collect();
++            assert!(begins.windows(2).all(|w| w[0].0 == w[1].0), ".pdata spans code sections: {begins:?}");
++            assert!(begins.windows(2).all(|w| w[0].1 < w[1].1), ".pdata out of address order: {begins:?}");
++            described.extend(begins);
++        }
++        described.sort();
++        assert_eq!(described.len(), 5);
++        assert_eq!(described.iter().filter(|(s, _)| s == ".text$z").count(), 2);
++    }
++
+     #[test]
+     fn msvc_weak_functions_and_data_share_defaults_across_objects() {
+         use forge_ir::unwind::MSVC_CATCH_TYPEINFO;

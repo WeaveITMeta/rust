@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weave-toolchain <weave-toolchain@localhost>
+Date: Mon, 14 Dec 2026 16:38:28 -0700
+Subject: [PATCH 4/4] forge-tool: put a long rustc command in an argument file
+ on Windows
+
+Windows starts a process with a command line of at most 32,767 UTF-16
+units. Cargo moves a rustc command over that limit into an @file, but
+it measures the command it hands to Forge. The wrapper then adds its
+own flags (-Zcodegen-backend=<plugin path>, --remap-path-prefix, ...),
+which can take a command cargo kept on the line over the limit, and
+rustc never starts: "The filename or extension is too long. (os error
+206)". A unit with many dependencies in a long target directory hits
+it (bevy_render in a large workspace did).
+
+On Windows, when the command line the standard library would build is
+longer than 32,000 units, or the system refuses it with error 206,
+rustc's arguments go to a new private argument file, one a line, and
+rustc gets @file. The file is deleted after rustc exits. An @file among
+the arguments is read into the new file, as rustc reads it on the
+command line. rustdoc's argument file writer now shares the code.
+---
+ crates/forge-tool/src/wrapper.rs | 229 +++++++++++++++++++++++++++----
+ 1 file changed, 200 insertions(+), 29 deletions(-)
+
+diff --git a/crates/forge-tool/src/wrapper.rs b/crates/forge-tool/src/wrapper.rs
+index ce311873..7382dcb1 100644
+--- a/crates/forge-tool/src/wrapper.rs
++++ b/crates/forge-tool/src/wrapper.rs
+@@ -3321,16 +3321,133 @@ fn clippy_key(driver: Option<&Path>, inv: &Invocation, cwd: &Path, env: impl Fn(
+ const CARGO_LINTS: &str = "clippy::cargo lints read the whole workspace";
+ 
+ fn command(compiler: &[String], args: &[String], extra: &[String], sdkroot: Option<&str>, bootstrap: bool) -> Command {
+-    let mut cmd = Command::new(&compiler[0]);
+-    cmd.args(&compiler[1..]);
+-    // After `--` rustc reads only file names: what we add goes before it.
+-    if let Some(end) = args.iter().position(|arg| arg == "--") {
+-        cmd.args(&args[..end]).args(extra).args(&args[end..]);
+-    } else {
+-        cmd.args(args).args(extra);
+-    }
+     if bootstrap {
+         debug_assert!(extra.iter().any(|a| a.starts_with("-Zcodegen-backend=")));
++    }
++    command_with_args(compiler, rustc_arguments(args, extra), sdkroot, bootstrap)
++}
++
++/// rustc's arguments: `args` with `extra` added. After `--` rustc reads only
++/// file names: what we add goes before it.
++fn rustc_arguments<'a>(args: &'a [String], extra: &'a [String]) -> Vec<&'a str> {
++    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
++    args[..end].iter().chain(extra).chain(&args[end..]).map(String::as_str).collect()
++}
++
++/// Windows takes a command line of at most 32,767 UTF-16 units, its end
++/// included (`CreateProcessW`). Cargo puts a rustc command that would be
++/// longer in an argument file, but it measures the command it passes to
++/// Forge: Forge's flags (the backend's path, path remaps) can take a command
++/// just under the limit over it, and the system then refuses to start rustc
++/// (os error 206, `ERROR_FILENAME_EXCED_RANGE`). Over this length, rustc's
++/// arguments go to an argument file ([`spawn_rustc`]).
++const WINDOWS_COMMAND_LINE_SPILL: usize = 32_000;
++
++/// The system's error for a command line over the limit.
++const ERROR_FILENAME_EXCED_RANGE: i32 = 206;
++
++/// The length in UTF-16 units of the Windows command line that the standard
++/// library builds for `program` and `args`: the program in quotes, then each
++/// argument after a space, in quotes when it is empty or has a space or a
++/// tab, with a backslash before each `"` and each backslash that comes
++/// before a `"` (or before the closing quote) doubled.
++fn windows_command_line_len<'a>(program: &str, args: impl IntoIterator<Item = &'a str>) -> usize {
++    fn quoted_len(arg: &str, always: bool) -> usize {
++        let quote = always || arg.is_empty() || arg.contains([' ', '\t']);
++        let (mut len, mut backslashes) = (0, 0);
++        for c in arg.chars() {
++            if c == '\\' {
++                backslashes += 1;
++            } else {
++                if c == '"' {
++                    len += backslashes + 1;
++                }
++                backslashes = 0;
++            }
++            len += c.len_utf16();
++        }
++        if quote { len + backslashes + 2 } else { len }
++    }
++    quoted_len(program, true) + args.into_iter().map(|arg| 1 + quoted_len(arg, false)).sum::<usize>()
++}
++
++/// Writes arguments to a new argument file, one a line, and returns the
++/// `@path` argument that names it. rustc and rustdoc read such a file as
++/// its lines, without their final `\r`, and do not expand an `@` in them
++/// again. The file goes with the directory.
++fn write_argfile<'a>(tag: &str, args: impl IntoIterator<Item = &'a OsStr>) -> io::Result<(crate::private_tmp::PrivateDir, OsString)> {
++    let mut text = String::new();
++    for arg in args {
++        let Some(line) = arg.to_str().filter(|line| !line.contains('\n') && !line.ends_with('\r')) else {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("argument `{}` is not one line", arg.to_string_lossy())));
++        };
++        text.push_str(line);
++        text.push('\n');
++    }
++    let dir = crate::private_tmp::PrivateDir::new(tag)?;
++    dir.create_file("args")?.write_all(text.as_bytes())?;
++    let mut arg = OsString::from("@");
++    arg.push(dir.path().join("args"));
++    Ok((dir, arg))
++}
++
++/// [`command`] with all of rustc's arguments in an argument file. An `@file`
++/// among them is replaced by its lines, as rustc would read it on the
++/// command line: rustc does not expand one found in a file.
++fn argfile_command(
++    compiler: &[String],
++    args: &[&str],
++    sdkroot: Option<&str>,
++    bootstrap: bool,
++) -> io::Result<(Command, crate::private_tmp::PrivateDir)> {
++    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
++    let expanded = expand_rustdoc_argfiles(&args);
++    if expanded.is_none() && args.iter().any(|arg| arg.as_encoded_bytes().starts_with(b"@")) {
++        return Err(io::Error::new(io::ErrorKind::NotFound, "an argument file of the command cannot be read"));
++    }
++    let (dir, arg) = write_argfile("rustc-args", expanded.as_ref().unwrap_or(&args).iter().map(OsString::as_os_str))?;
++    Ok((command_with_args(compiler, [arg], sdkroot, bootstrap), dir))
++}
++
++/// Starts rustc as [`command`] builds it, with `adjust` applied. On Windows,
++/// when the command line would be longer than [`WINDOWS_COMMAND_LINE_SPILL`]
++/// or the system refuses it as too long, rustc gets its arguments in an
++/// argument file. The returned directory holds that file: keep it until
++/// rustc has exited.
++#[allow(clippy::too_many_arguments)]
++fn spawn_rustc(
++    lease: &mut crate::scheduler::Lease,
++    compiler: &[String],
++    args: &[String],
++    extra: &[String],
++    sdkroot: Option<&str>,
++    bootstrap: bool,
++    adjust: impl Fn(&mut Command),
++) -> io::Result<(std::process::Child, Option<crate::private_tmp::PrivateDir>)> {
++    let all = rustc_arguments(args, extra);
++    let spill = |lease: &mut crate::scheduler::Lease| {
++        let (mut cmd, dir) = argfile_command(compiler, &all, sdkroot, bootstrap)?;
++        adjust(&mut cmd);
++        lease.spawn(&mut cmd).map(|child| (child, Some(dir)))
++    };
++    let programs = compiler.iter().map(String::as_str);
++    if cfg!(windows) && windows_command_line_len(&compiler[0], programs.skip(1).chain(all.iter().copied())) > WINDOWS_COMMAND_LINE_SPILL {
++        return spill(lease);
++    }
++    let mut cmd = command(compiler, args, extra, sdkroot, bootstrap);
++    adjust(&mut cmd);
++    match lease.spawn(&mut cmd) {
++        Ok(child) => Ok((child, None)),
++        Err(e) if cfg!(windows) && e.raw_os_error() == Some(ERROR_FILENAME_EXCED_RANGE) => spill(lease),
++        Err(e) => Err(e),
++    }
++}
++
++/// The command that runs `compiler` with rustc's arguments `rargs`.
++fn command_with_args<S: AsRef<OsStr>>(compiler: &[String], rargs: impl IntoIterator<Item = S>, sdkroot: Option<&str>, bootstrap: bool) -> Command {
++    let mut cmd = Command::new(&compiler[0]);
++    cmd.args(&compiler[1..]).args(rargs);
++    if bootstrap {
+         cmd.env("RUSTC_BOOTSTRAP", "1");
+     }
+     if let Some(sdk) = sdkroot {
+@@ -3649,20 +3766,7 @@ fn expand_rustdoc_argfiles(args: &[OsString]) -> Option<Vec<OsString>> {
+ /// Writes rustdoc's arguments to a new argfile, one a line, and returns the
+ /// `@path` argument that names it. The file goes with the directory.
+ fn write_rustdoc_argfile(args: &[OsString]) -> io::Result<(crate::private_tmp::PrivateDir, OsString)> {
+-    let mut text = String::new();
+-    for arg in args {
+-        // Rustdoc reads lines, without their final `\r`.
+-        let Some(line) = arg.to_str().filter(|line| !line.contains('\n') && !line.ends_with('\r')) else {
+-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("argument `{}` is not one line", arg.to_string_lossy())));
+-        };
+-        text.push_str(line);
+-        text.push('\n');
+-    }
+-    let dir = crate::private_tmp::PrivateDir::new("rustdoc-args")?;
+-    dir.create_file("args")?.write_all(text.as_bytes())?;
+-    let mut arg = OsString::from("@");
+-    arg.push(dir.path().join("args"));
+-    Ok((dir, arg))
++    write_argfile("rustdoc-args", args.iter().map(OsString::as_os_str))
+ }
+ 
+ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
+@@ -3806,8 +3910,9 @@ fn exec_plain_with_job(
+     job: Option<crate::scheduler::JobProfile>,
+ ) -> i32 {
+     let mut lease = crate::scheduler::Lease::acquire_for(job);
+-    let spawned = lease.spawn(&mut command(compiler, args, extra, sdkroot, bootstrap));
+-    match spawned.and_then(|child| lease.wait_and_record(child)) {
++    let spawned = spawn_rustc(&mut lease, compiler, args, extra, sdkroot, bootstrap, |_| {});
++    // The argument file, if any, goes after rustc has exited.
++    match spawned.and_then(|(child, _argfile)| lease.wait_and_record(child)) {
+         Ok(s) => s.code().unwrap_or(1),
+         Err(e) => {
+             eprintln!("forge: cannot run {}: {e}", compiler[0]);
+@@ -3924,11 +4029,15 @@ fn run_rustc<T>(
+     mut after_line: impl FnMut(T),
+ ) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
+     let mut lease = crate::scheduler::Lease::acquire_for(job);
+-    let mut cmd = command(compiler, args, extra, sdkroot, bootstrap);
+-    if forward.llvm_codegen {
+-        cmd.env(LLVM_CODEGEN_ENV, "1");
+-    }
+-    let mut child = lease.spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
++    let llvm_codegen = forward.llvm_codegen;
++    // `_argfile` (rustc's arguments, when the command line would be too long)
++    // lives until this function returns, after rustc has exited.
++    let (mut child, _argfile) = spawn_rustc(&mut lease, compiler, args, extra, sdkroot, bootstrap, |cmd| {
++        if llvm_codegen {
++            cmd.env(LLVM_CODEGEN_ENV, "1");
++        }
++        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
++    })?;
+     let mut child_out = child.stdout.take().unwrap();
+     let out_thread = std::thread::spawn(move || {
+         let mut all = Vec::new();
+@@ -12931,6 +13040,68 @@ mod tests {
+         assert_eq!(ran(&args("a.rs -- b.rs")), ["a.rs", "-Zcodegen-backend=/plugin.dylib", "--", "b.rs"]);
+     }
+ 
++    #[test]
++    fn windows_command_lines_are_measured_as_the_standard_library_quotes_them() {
++        // `"C:\r.exe"`, then ` "b c"`, ` ""`, ` x\\\"y` and ` "a b\\"`.
++        assert_eq!(windows_command_line_len(r"C:\r.exe", []), 10);
++        assert_eq!(windows_command_line_len(r"C:\r.exe", ["b c"]), 10 + 6);
++        assert_eq!(windows_command_line_len(r"C:\r.exe", [""]), 10 + 3);
++        assert_eq!(windows_command_line_len(r"C:\r.exe", [r#"x\"y"#]), 10 + 7);
++        assert_eq!(windows_command_line_len(r"C:\r.exe", [r"a b\"]), 10 + 8);
++        // UTF-16 units, not bytes.
++        assert_eq!(windows_command_line_len("r", ["é𝄞"]), 3 + 4);
++    }
++
++    /// Cargo measures the command it gives Forge; Forge's flags can take it
++    /// over Windows' limit, where rustc would not start (os error 206). Its
++    /// arguments then go to a file, which rustc reads, and which goes after.
++    #[test]
++    fn a_rustc_command_over_the_windows_limit_runs_from_an_argument_file() {
++        let dir = crate::private_tmp::PrivateDir::new("long-rustc-command").unwrap();
++        let src = dir.path().join("long.rs");
++        let rmeta = dir.path().join("liblong.rmeta");
++        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
++        let mut args: Vec<String> = ["--crate-name=long", "--crate-type=lib", "--edition=2021"].map(String::from).to_vec();
++        args.push(format!("--emit=metadata={}", rmeta.display()));
++        args.push(src.display().to_string());
++        let mut n = 0;
++        while windows_command_line_len(&rustc, args.iter().map(String::as_str)) < 33_000 {
++            args.push(format!("--cfg=forge_long_command_line_padding_{n}"));
++            n += 1;
++        }
++        // Each `--cfg` must reach rustc: the crate compiles only with the first and the last.
++        fs::write(&src, format!("#[cfg(not(all(forge_long_command_line_padding_0, forge_long_command_line_padding_{})))]\ncompile_error!(\"rustc did not get every argument\");\n", n - 1)).unwrap();
++        let extra = ["--cap-lints=allow".to_string()];
++        assert!(windows_command_line_len(&rustc, rustc_arguments(&args, &extra)) > 33_000);
++        let mut lease = crate::scheduler::Lease::acquire_for(None);
++        let (mut child, argfile) = spawn_rustc(&mut lease, &[rustc.clone()], &args, &extra, None, false, |_| {})
++            .unwrap_or_else(|e| panic!("cannot start rustc with a {}-character command: {e}", windows_command_line_len(&rustc, rustc_arguments(&args, &extra))));
++        assert_eq!(argfile.is_some(), cfg!(windows));
++        assert!(child.wait().unwrap().success());
++        assert!(rmeta.exists());
++        if let Some(argfile) = argfile {
++            let file = argfile.path().join("args");
++            let lines = fs::read_to_string(&file).unwrap();
++            assert_eq!(lines.lines().collect::<Vec<_>>(), rustc_arguments(&args, &extra));
++            let path = argfile.path().to_owned();
++            drop(argfile);
++            assert!(!path.exists());
++        }
++        // An `@file` among the arguments is read into the new file, as rustc
++        // would have read it on the command line.
++        let at = dir.path().join("cargo-args");
++        fs::write(&at, args[5..].join("\n")).unwrap();
++        let mut mixed = args[..5].to_vec();
++        mixed.push(format!("@{}", at.display()));
++        mixed.extend(args[5..].iter().cloned());
++        let (_cmd, written) = argfile_command(&[rustc.clone()], &rustc_arguments(&mixed, &extra), None, false).unwrap();
++        let lines = fs::read_to_string(written.path().join("args")).unwrap();
++        let mut want = rustc_arguments(&args[..5], &[]);
++        want.extend(args[5..].iter().map(String::as_str));
++        want.extend(rustc_arguments(&args[5..], &extra));
++        assert_eq!(lines.lines().collect::<Vec<_>>(), want);
++    }
++
+     #[test]
+     fn every_rustc_option_with_a_separate_value_is_read_as_its_option() {
+         let f = Fixture::new("value-options");
